@@ -20,8 +20,14 @@ Prefer APIs, terminal commands, or file tools whenever the task does not require
 | **Non-AX / Non-CDP GUI** | Foreground-only | Blocked in `background_strict`. Requires trusted `MACOS_CONTROL_INPUT_MODE=foreground` for `focus_app`, `mouse_action`, `keyboard_action`. |
 
 ## Observe → Act → Verify Loop
-1. **Observe:** Call `observe_window` (native) or `cdp_observe` (browser) to get a fresh `snapshotId`/`selector` and current UI state.
-2. **Act:** Dispatch a single targeted action (`ax_action` or `cdp_action`). For `cdp_action` / `cdp_navigate`, you may pass an optional typed `expectedOutcome` (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count`) with `mode: "state_transition"` or `"final_state"`.
+1. **Observe:** Call `observe_window` (native) or `cdp_observe` (browser) to get a fresh `snapshotId`/`selector` and current UI state. `cdp_observe` returns only document-unique selectors (unique IDs, reliable attributes, or scoped ancestor paths); if no unique selector exists (e.g., Shadow DOM), `selector` is omitted rather than exposing a non-unique `nth-of-type`.
+2. **Act:** Dispatch a single targeted action (`ax_action` or `cdp_action`). `cdp_action` rejects ambiguous (`AMBIGUOUS_TARGET`), missing (`STALE_TARGET`), or invalid (`INVALID_ARGS`) selectors before dispatch. For `cdp_action` / `cdp_navigate`, you may pass an optional typed `expectedOutcome` (`mode: "state_transition"` or `"final_state"`, with a required `condition` wrapper: `element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count`), e.g.:
+   ```json
+   {
+     "mode": "final_state",
+     "condition": { "type": "element_visible", "selector": "#panel" }
+   }
+   ```
 3. **Verify:** Inspect the Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `evidence`, `safeToRetry`) and actual UI/DOM state (`capture_window` / `cdp_screenshot` / re-observe if needed).
 
 ## Unified Action Receipt & Reporting

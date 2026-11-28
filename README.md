@@ -58,9 +58,9 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 7. `ax_action` — Performs semantic AX actions (`press`, `focus`, `set_value`, `increment`, `decrement`, `show_menu`, `confirm`, `cancel`) by `snapshotId` + `elementId` with stale-target protection, read-back verification, and Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `actionId`, `backend`, `target`, `durationMs`, `evidence`, advisory `safeToRetry`).
 8. `cdp_session` — Manages an isolated background Chrome CDP session (`start`, `close`, `status`, `list_tabs`, `new_tab`, `select_tab`, `close_tab`) using a temp `--user-data-dir` and `127.0.0.1` ephemeral port (`headless: true` default; `headless: false` requires `MACOS_CONTROL_CDP_ALLOW_HEADFUL=1`). In `background_strict`, requires `chrome-headless-shell` (or explicit `MACOS_CONTROL_CDP_BROWSER_PATH` / `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`).
 9. `cdp_navigate` — Navigates a managed CDP tab to `http://`, `https://`, or `about:` URLs (`file://` disabled unless `MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1`) without activating or bringing it to front; supports optional `expectedOutcome` verification.
-10. `cdp_observe` — Inspects interactive DOM elements (`elementId`, `tag`, `role`, `label`, `value`, `selector`, `bounds`) in a managed CDP tab.
+10. `cdp_observe` — Inspects interactive DOM elements (`elementId`, `tag`, `role`, `label`, `value`, `selector`, `bounds`) in a managed CDP tab. Generates unique CSS selectors (unique IDs, reliable attributes, or scoped ancestor paths validated against `document.querySelectorAll`, with CSS escaping and duplicate-ID handling); omits `selector` if a unique selector cannot be generated (never falls back to non-unique relative `nth-of-type`).
 11. `cdp_screenshot` — Captures a PNG screenshot of a managed CDP tab via `Page.captureScreenshot` (works even when headless or occluded).
-12. `cdp_action` — Performs background CDP input (`click`, `double_click`, `text_input`, `key_press`, `scroll`, `drag_and_drop`) on a managed Chrome tab with zero OS mouse/focus/clipboard interference and optional `expectedOutcome` verification (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count` in `final_state` or `state_transition` mode).
+12. `cdp_action` — Performs background CDP input (`click`, `double_click`, `text_input`, `key_press`, `scroll`, `drag_and_drop`) on a managed Chrome tab with zero OS mouse/focus/clipboard interference and optional `expectedOutcome` verification (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count` wrapped in `condition`, in `final_state` or `state_transition` mode). Rejects ambiguous (`AMBIGUOUS_TARGET`), missing (`STALE_TARGET`), or invalid (`INVALID_ARGS`) selectors before dispatch without silently picking the first match.
 
 ## Safe Rollback
 
@@ -141,6 +141,31 @@ Add the following entry to your global Antigravity `mcp_config.json` (typically 
 ```
 
 > Adjust `MACOS_CONTROL_ALLOWLIST` to only the specific apps you want to automate.
+
+### Post-Build MCP Reload & Smoke Test
+
+After updating or rebuilding the server (`npm run build`), MCP clients cache tool schemas from `tools/list`:
+
+1. **Build:** `npm run build`
+2. **Reload MCP:** Reload/restart only the `macos-computer-use` MCP server in your client (e.g., Antigravity MCP Servers panel).
+3. **Refresh tool discovery:** Confirm `tools/list` exposes schemas for all 12 tools and `initialize` reports the updated `serverInfo.version`.
+4. **Runtime smoke test:** Start a headless session (`cdp_session(action="start")`), navigate, observe, and run a `cdp_action` with `expectedOutcome` using the `condition` wrapper:
+
+```json
+{
+  "action": "click",
+  "selector": "#submit-btn",
+  "expectedOutcome": {
+    "mode": "state_transition",
+    "timeoutMs": 2000,
+    "pollIntervalMs": 50,
+    "condition": {
+      "type": "element_visible",
+      "selector": "#dashboard"
+    }
+  }
+}
+```
 
 ## Required macOS Permissions
 
