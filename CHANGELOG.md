@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-11-28
+
+### Added
+- **CDP Expected Outcome MVP (`src/schemas.ts`, `src/cdp.ts`, `src/receipt.ts`, `src/server.ts`):**
+  - Added optional `expectedOutcome` to `cdp_navigate` and `cdp_action` with 6 typed conditions (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count`), bounded polling (`timeoutMs` 100–10,000ms, `pollIntervalMs` 25–1,000ms), and `mode: "final_state" | "state_transition"`.
+  - Validates `expectedOutcome` before dispatch, captures pre-action satisfaction, dispatches the action once, never switches tabs/sessions, and maps outcomes to `verificationStatus` (`passed`, `failed`, `inconclusive`, `not_run`) independently of `executionStatus`.
+  - Redacts expected text/value/pattern secrets from receipts and evidence.
+- **Tests & documentation:** Added `test/expected-outcome.test.ts` covering schema/pre-dispatch validation, disconnect handling, and live CDP E2E scenarios; updated `README.md` and `.agents/skills/macos-computer-use/SKILL.md`.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

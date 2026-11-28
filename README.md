@@ -57,10 +57,10 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 6. `observe_window` — Traverses the native `AXUIElement` tree of an allowlisted window (`maxDepth`, `maxNodes`, `maxPayloadBytes` bounded) and returns a `snapshotId`, UI state, and elements (`elementId`, `role`, `label`, `value`, `bounds`, `actions`).
 7. `ax_action` — Performs semantic AX actions (`press`, `focus`, `set_value`, `increment`, `decrement`, `show_menu`, `confirm`, `cancel`) by `snapshotId` + `elementId` with stale-target protection, read-back verification, and Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `actionId`, `backend`, `target`, `durationMs`, `evidence`, advisory `safeToRetry`).
 8. `cdp_session` — Manages an isolated background Chrome CDP session (`start`, `close`, `status`, `list_tabs`, `new_tab`, `select_tab`, `close_tab`) using a temp `--user-data-dir` and `127.0.0.1` ephemeral port (`headless: true` default; `headless: false` requires `MACOS_CONTROL_CDP_ALLOW_HEADFUL=1`). In `background_strict`, requires `chrome-headless-shell` (or explicit `MACOS_CONTROL_CDP_BROWSER_PATH` / `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`).
-9. `cdp_navigate` — Navigates a managed CDP tab to `http://`, `https://`, or `about:` URLs (`file://` disabled unless `MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1`).
+9. `cdp_navigate` — Navigates a managed CDP tab to `http://`, `https://`, or `about:` URLs (`file://` disabled unless `MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1`) without activating or bringing it to front; supports optional `expectedOutcome` verification.
 10. `cdp_observe` — Inspects interactive DOM elements (`elementId`, `tag`, `role`, `label`, `value`, `selector`, `bounds`) in a managed CDP tab.
 11. `cdp_screenshot` — Captures a PNG screenshot of a managed CDP tab via `Page.captureScreenshot` (works even when headless or occluded).
-12. `cdp_action` — Performs background CDP input (`click`, `double_click`, `text_input`, `key_press`, `scroll`, `drag_and_drop`) on a managed Chrome tab with zero OS mouse/focus/clipboard interference.
+12. `cdp_action` — Performs background CDP input (`click`, `double_click`, `text_input`, `key_press`, `scroll`, `drag_and_drop`) on a managed Chrome tab with zero OS mouse/focus/clipboard interference and optional `expectedOutcome` verification (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count` in `final_state` or `state_transition` mode).
 
 ## Safe Rollback
 

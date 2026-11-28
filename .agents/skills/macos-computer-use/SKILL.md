@@ -21,7 +21,7 @@ Prefer APIs, terminal commands, or file tools whenever the task does not require
 
 ## Observe → Act → Verify Loop
 1. **Observe:** Call `observe_window` (native) or `cdp_observe` (browser) to get a fresh `snapshotId`/`selector` and current UI state.
-2. **Act:** Dispatch a single targeted action (`ax_action` or `cdp_action`).
+2. **Act:** Dispatch a single targeted action (`ax_action` or `cdp_action`). For `cdp_action` / `cdp_navigate`, you may pass an optional typed `expectedOutcome` (`element_visible`, `element_hidden`, `text_equals`, `value_equals`, `url_matches`, `element_count`) with `mode: "state_transition"` or `"final_state"`.
 3. **Verify:** Inspect the Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `evidence`, `safeToRetry`) and actual UI/DOM state (`capture_window` / `cdp_screenshot` / re-observe if needed).
 
 ## Unified Action Receipt & Reporting

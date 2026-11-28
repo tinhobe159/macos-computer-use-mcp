@@ -180,10 +180,52 @@ export const CdpSessionInputSchema = z
     }
   });
 
+export const ExpectedOutcomeConditionSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("element_visible"),
+    selector: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("element_hidden"),
+    selector: z.string().min(1),
+  }),
+  z.object({
+    type: z.literal("text_equals"),
+    selector: z.string().min(1),
+    text: z.string(),
+  }),
+  z.object({
+    type: z.literal("value_equals"),
+    selector: z.string().min(1),
+    value: z.string(),
+  }),
+  z.object({
+    type: z.literal("url_matches"),
+    pattern: z.string().min(1).max(500),
+    matchMode: z.enum(["exact", "contains"]).default("contains"),
+  }),
+  z.object({
+    type: z.literal("element_count"),
+    selector: z.string().min(1),
+    count: z.number().int().min(0),
+  }),
+]);
+
+export const ExpectedOutcomeSchema = z.object({
+  mode: z.enum(["final_state", "state_transition"]).default("final_state"),
+  timeoutMs: z.number().int().min(100).max(10_000).default(2_000),
+  pollIntervalMs: z.number().int().min(25).max(1_000).default(50),
+  condition: ExpectedOutcomeConditionSchema,
+});
+
+export type ExpectedOutcomeCondition = z.infer<typeof ExpectedOutcomeConditionSchema>;
+export type ExpectedOutcome = z.infer<typeof ExpectedOutcomeSchema>;
+
 export const CdpNavigateInputSchema = z.object({
   sessionId: z.string().min(1).optional(),
   tabId: z.string().min(1).optional(),
   url: z.string().min(1),
+  expectedOutcome: ExpectedOutcomeSchema.optional(),
   inputMode: InputModeSchema,
 });
 
@@ -215,6 +257,7 @@ export const CdpActionInputSchema = z
     modifiers: z.array(z.enum(["cmd", "command", "meta", "shift", "alt", "option", "ctrl", "control"])).default([]),
     deltaX: z.number().default(0),
     deltaY: z.number().default(120),
+    expectedOutcome: ExpectedOutcomeSchema.optional(),
     inputMode: InputModeSchema,
   })
   .superRefine((val, ctx) => {
