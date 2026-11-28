@@ -6,6 +6,7 @@ import {
   CdpActionInputBaseSchema,
   CdpActionInputSchema,
   CdpNavigateInputSchema,
+  CdpObserveInputBaseSchema,
   CdpObserveInputSchema,
   CdpScreenshotInputSchema,
   CdpSessionInputBaseSchema,
@@ -119,7 +120,7 @@ function extractExpectedOutcomeSecrets(expectedOutcome?: {
 export function createMacosControlServer(options: { cdpManager?: CdpManager } = {}): McpServer {
   const server = new McpServer({
     name: "macos-computer-use-mcp",
-    version: "0.2.2",
+    version: "0.3.0",
   });
   const cdpManager = options.cdpManager ?? new CdpManager();
 
@@ -854,16 +855,24 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
   server.registerTool(
     "cdp_observe",
     {
-      description: "[Background-safe] Inspect interactive DOM elements (selector, role, label, value, bounds) in a managed CDP tab.",
-      inputSchema: CdpObserveInputSchema,
+      description:
+        "[Background-safe] Context-aware semantic DOM observation in a managed CDP tab. Detects active surfaces (dialogs, drawers, expanded comboboxes/menus/popovers), prioritizes focused/overlay/dialog/invalid elements, enriches semantic states and table-row/form/dialog context, reports visible UI feedback, and enforces scope ('auto', 'page', 'active_surface', 'selector') with bounded coverage.",
+      inputSchema: CdpObserveInputBaseSchema,
     },
-    async (args) => {
+    async (rawArgs) => {
       try {
+        const parsed = CdpObserveInputSchema.safeParse(rawArgs);
+        if (!parsed.success) {
+          throw new NativeBridgeError("INVALID_ARGS", parsed.error.issues.map((i) => i.message).join("; "));
+        }
+        const args = parsed.data;
         enforceInputPolicy({ requiresForeground: false, requestedMode: args.inputMode });
         const result = await cdpManager.observe({
           sessionId: args.sessionId,
           tabId: args.tabId,
           maxElements: args.maxElements,
+          scope: args.scope,
+          selector: args.selector,
         });
         return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
       } catch (err) {

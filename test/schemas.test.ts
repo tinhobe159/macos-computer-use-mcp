@@ -5,6 +5,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import {
   AXActionInputSchema,
   CaptureWindowInputSchema,
+  CdpObserveInputSchema,
   FocusAppInputSchema,
   KeyboardActionInputSchema,
   MouseActionInputSchema,
@@ -122,6 +123,15 @@ describe("MCP input schemas", () => {
       true
     );
   });
+  it("validates cdp_observe scope and selector rules", () => {
+    const def = CdpObserveInputSchema.parse({});
+    assert.equal(def.scope, "auto");
+    assert.equal(def.maxElements, 100);
+    assert.equal(CdpObserveInputSchema.safeParse({ scope: "selector" }).success, false);
+    assert.equal(CdpObserveInputSchema.safeParse({ scope: "page", selector: "#form" }).success, false);
+    assert.equal(CdpObserveInputSchema.safeParse({ scope: "selector", selector: "#form" }).success, true);
+    assert.equal(CdpObserveInputSchema.safeParse({ scope: "active_surface" }).success, true);
+  });
 });
 
 describe("MCP tool schema discovery & runtime cross-field validation", () => {
@@ -133,7 +143,7 @@ describe("MCP tool schema discovery & runtime cross-field validation", () => {
 
     try {
       const serverVersion = client.getServerVersion();
-      assert.equal(serverVersion?.version, "0.2.2");
+      assert.equal(serverVersion?.version, "0.3.0");
 
       const { tools } = await client.listTools();
       assert.equal(tools.length, 12);
@@ -149,7 +159,7 @@ describe("MCP tool schema discovery & runtime cross-field validation", () => {
         ax_action: { required: ["snapshotId", "elementId", "action"], props: ["snapshotId", "elementId", "action", "text", "coordinateFallback"] },
         cdp_session: { required: ["action"], props: ["action", "sessionId", "tabId", "url", "headless", "inputMode"] },
         cdp_navigate: { required: ["url"], props: ["sessionId", "tabId", "url", "expectedOutcome", "inputMode"] },
-        cdp_observe: { props: ["sessionId", "tabId", "maxElements", "inputMode"] },
+        cdp_observe: { props: ["sessionId", "tabId", "maxElements", "scope", "selector", "inputMode"] },
         cdp_screenshot: { props: ["sessionId", "tabId", "inputMode"] },
         cdp_action: { required: ["action"], props: ["sessionId", "tabId", "action", "selector", "text", "key", "expectedOutcome", "inputMode"] },
       };

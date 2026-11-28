@@ -229,11 +229,41 @@ export const CdpNavigateInputSchema = z.object({
   inputMode: InputModeSchema,
 });
 
-export const CdpObserveInputSchema = z.object({
+export const CdpObserveScopeSchema = z
+  .enum(["auto", "page", "active_surface", "selector"])
+  .default("auto")
+  .describe(
+    "Observation scope: 'auto' (default, context-prioritized), 'page' (full page in DOM order), 'active_surface' (detected active dialog/overlay/popover), or 'selector' (subtree of a unique CSS selector)."
+  );
+
+export const CdpObserveInputBaseSchema = z.object({
   sessionId: z.string().min(1).optional(),
   tabId: z.string().min(1).optional(),
   maxElements: z.number().int().min(1).max(300).default(100),
+  scope: CdpObserveScopeSchema,
+  selector: z
+    .string()
+    .min(1)
+    .optional()
+    .describe("Unique CSS selector for scope='selector'. Rejected if missing, invalid, or ambiguous."),
   inputMode: InputModeSchema,
+});
+
+export const CdpObserveInputSchema = CdpObserveInputBaseSchema.superRefine((val, ctx) => {
+  if (val.scope === "selector" && !val.selector) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["selector"],
+      message: "selector is required when scope is 'selector'.",
+    });
+  }
+  if (val.selector && val.scope !== "selector") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["scope"],
+      message: "scope must be 'selector' when selector is provided.",
+    });
+  }
 });
 
 export const CdpScreenshotInputSchema = z.object({
@@ -291,3 +321,5 @@ export type MouseActionInput = z.infer<typeof MouseActionInputSchema>;
 export type KeyboardActionInput = z.infer<typeof KeyboardActionInputSchema>;
 export type ObserveWindowInput = z.infer<typeof ObserveWindowInputSchema>;
 export type AXActionInput = z.infer<typeof AXActionInputSchema>;
+export type CdpObserveScope = z.infer<typeof CdpObserveScopeSchema>;
+export type CdpObserveInput = z.infer<typeof CdpObserveInputSchema>;
