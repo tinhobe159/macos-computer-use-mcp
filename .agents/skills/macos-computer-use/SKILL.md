@@ -22,14 +22,14 @@ Prefer APIs, terminal commands, or file tools whenever the task does not require
 ## Observe → Act → Verify Loop
 1. **Observe:** Call `observe_window` (native) or `cdp_observe` (browser) to get a fresh `snapshotId`/`selector` and current UI state.
 2. **Act:** Dispatch a single targeted action (`ax_action` or `cdp_action`).
-3. **Verify:** Check the returned `resultCode` and actual UI/DOM state (`capture_window` / `cdp_screenshot` / re-observe if needed).
+3. **Verify:** Inspect the Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `evidence`, `safeToRetry`) and actual UI/DOM state (`capture_window` / `cdp_screenshot` / re-observe if needed).
 
-## Result Codes & Reporting
-- `VERIFIED_SUCCESS` → **PASS** (UI/DOM change confirmed).
-- `ACTION_DISPATCHED_UNVERIFIED` → **UNVERIFIED** (do not blind-retry; re-observe state first).
-- `BACKGROUND_INPUT_UNSUPPORTED` / `FOREGROUND_PERMISSION_REQUIRED` / `USER_INTERFERENCE_DETECTED` → **BLOCKED** (stop immediately; do not restore focus/cursor or bypass).
-- `STALE_TARGET` / `STALE_SNAPSHOT` → Re-run `observe_window` / `cdp_observe` or `cdp_session(list_tabs)`.
-- Any other tool failure → **FAIL**.
+## Unified Action Receipt & Reporting
+- `executionStatus: "dispatched"` + `verificationStatus: "passed"` (`VERIFIED_SUCCESS`) → **PASS** (UI/DOM change confirmed in `evidence`).
+- `executionStatus: "dispatched"` + `verificationStatus: "inconclusive" | "not_run"` (`ACTION_DISPATCHED_UNVERIFIED`) → **UNVERIFIED** (do not blind-retry; re-observe state first).
+- `executionStatus: "unknown"` + `verificationStatus: "inconclusive"` (`safeToRetry: false`, e.g. `TIMEOUT`, `CDP_TIMEOUT`, `CDP_DISCONNECTED`, `CDP_BROWSER_CRASHED`, `BRIDGE_CRASHED`) → **UNKNOWN** (never blind-retry; re-observe UI/DOM state before acting again).
+- `executionStatus: "blocked"` + `verificationStatus: "not_run"` (`BACKGROUND_INPUT_UNSUPPORTED`, `FOREGROUND_PERMISSION_REQUIRED`, `USER_INTERFERENCE_DETECTED`, `STALE_SNAPSHOT`, `STALE_TARGET`, etc.) → **BLOCKED** (stop or re-observe as appropriate; never restore focus/cursor or bypass).
+- `executionStatus: "failed"` → **FAIL**.
 
 ## Session Lifecycle
 Always close managed browser sessions with `cdp_session(action="close")` when done.

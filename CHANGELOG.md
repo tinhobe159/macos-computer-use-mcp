@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-28
+
+### Added
+- **Unified Action Receipt (`src/receipt.ts`):** Standardized action receipts across AX (`ax_action`), CDP (`cdp_navigate`, `cdp_action`), and foreground (`focus_app`, `mouse_action`, `keyboard_action`) tools while preserving backward compatibility of `resultCode` and legacy response fields.
+- **Separated execution vs verification status:**
+  - `executionStatus`: `"dispatched" | "blocked" | "failed" | "unknown"`
+  - `verificationStatus`: `"passed" | "failed" | "inconclusive" | "not_run"`
+  - `safeToRetry` + `retryGuidance` when `executionStatus === "unknown"` (`TIMEOUT`, `CDP_TIMEOUT`, `CDP_DISCONNECTED`, `CDP_BROWSER_CRASHED`, `BRIDGE_CRASHED`, `CANCELLED`) to prevent blind retries.
+- **Receipt metadata & redaction:** Added `actionId`, `backend`, `target`, `durationMs`, `evidence` (using `valueMatched` instead of echoing raw input), and advisory `safeToRetry: false`; redacts raw action input payloads (`args.text`), `AXSecureTextField`, DOM `type="password"` fields, Bearer tokens, and URL credentials/query params across receipts, legacy fields (`readBackValue`, `details.title`, `details.url`), and errors.
+- **Phase-aware execution classification:** Distinguishes pre-dispatch blocks (`blocked`/`not_run`), pre-dispatch failures (`failed`/`not_run`), post-action interference (`USER_INTERFERENCE_DETECTED` during action -> `dispatched`/`inconclusive`), and conservative `unknown`/`inconclusive` for generic or in-flight errors (`TIMEOUT`, `CDP_TIMEOUT`, `CDP_ERROR`, `INTERNAL_ERROR`, `CDP_DISCONNECTED`, `CDP_BROWSER_CRASHED`, `BRIDGE_CRASHED`).
+- **Tests & documentation:** Added `test/receipt.test.ts` (unit, redaction, blocked, crash, timeout, duplicate-dispatch prevention, and live CDP receipt E2E); updated tool descriptions, `.agents/rules/computer-use-safety.md`, `.agents/skills/macos-computer-use/SKILL.md`, and `docs/RELEASE_NOTES_v0.2.0.md`.
+
 ## [0.1.1] - 2026-11-28
 
 ### Changed
