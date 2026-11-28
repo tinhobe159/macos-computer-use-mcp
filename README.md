@@ -55,7 +55,7 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 5. `keyboard_action` — `type_text` (prefers direct Accessibility `kAXSelectedTextAttribute` injection with read-back verification, falling back to `CGEvent` Unicode keystrokes only when the focused element does not support AX; returns `method` and `verified`), `paste_text` (clipboard-safe `NSPasteboard` + `Cmd+V` preserving all item types and checking `changeCount`), and `key_press`. Blocked in `background_strict`.
 6. `observe_window` — Traverses the native `AXUIElement` tree of an allowlisted window (`maxDepth`, `maxNodes`, `maxPayloadBytes` bounded) and returns a `snapshotId`, UI state, and elements (`elementId`, `role`, `label`, `value`, `bounds`, `actions`).
 7. `ax_action` — Performs semantic AX actions (`press`, `focus`, `set_value`, `increment`, `decrement`, `show_menu`, `confirm`, `cancel`) by `snapshotId` + `elementId` with stale-target protection, read-back verification, and `resultCode` (`VERIFIED_SUCCESS`, `ACTION_DISPATCHED_UNVERIFIED`, `USER_INTERFERENCE_DETECTED`, `BACKGROUND_INPUT_UNSUPPORTED`, `FOREGROUND_PERMISSION_REQUIRED`).
-8. `cdp_session` — Manages an isolated background Chrome CDP session (`start`, `close`, `status`, `list_tabs`, `new_tab`, `select_tab`, `close_tab`) using a temp `--user-data-dir` and `127.0.0.1` ephemeral port (`headless: true` default; `headless: false` requires `MACOS_CONTROL_CDP_ALLOW_HEADFUL=1`).
+8. `cdp_session` — Manages an isolated background Chrome CDP session (`start`, `close`, `status`, `list_tabs`, `new_tab`, `select_tab`, `close_tab`) using a temp `--user-data-dir` and `127.0.0.1` ephemeral port (`headless: true` default; `headless: false` requires `MACOS_CONTROL_CDP_ALLOW_HEADFUL=1`). In `background_strict`, requires `chrome-headless-shell` (or explicit `MACOS_CONTROL_CDP_BROWSER_PATH` / `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`).
 9. `cdp_navigate` — Navigates a managed CDP tab to `http://`, `https://`, or `about:` URLs (`file://` disabled unless `MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1`).
 10. `cdp_observe` — Inspects interactive DOM elements (`elementId`, `tag`, `role`, `label`, `value`, `selector`, `bounds`) in a managed CDP tab.
 11. `cdp_screenshot` — Captures a PNG screenshot of a managed CDP tab via `Page.captureScreenshot` (works even when headless or occluded).
@@ -63,12 +63,26 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 
 ## Safe Rollback
 
-To inspect or selectively revert changes without losing prior uncommitted work:
+Distinguish **safely preserving local development changes** from **rolling back a published release**:
+
+- **Preserve local uncommitted work** (note: `git diff` only captures tracked changes and excludes untracked files; `git checkout <branch>` does not guarantee removal of uncommitted changes):
 
 ```bash
+git status -u                                  # inspect both modified and untracked files
+git stash push -u -m "wip-backup"              # safely save tracked + untracked changes
+# or for tracked diffs only:
 git diff > /tmp/local-backup.patch
 git checkout -p -- src/ native/ test/ README.md
 npm run build
+```
+
+- **Roll back a published release** (after committing/releasing on `main`):
+
+```bash
+git checkout main
+git revert <release-commit-sha>                # non-destructive history-preserving rollback
+# or inspect/pin the previous release tag directly:
+git checkout v0.1.0
 ```
 
 ## Known Limitations & Untested Scenarios
@@ -76,7 +90,7 @@ npm run build
 - **`CGEvent` fallback focus race & `virtualKey: 49` (observed keyboard leakage):** When `type_text` (foreground-only mode) falls back to `cgevent_unicode` on elements that do not support `kAXSelectedTextAttribute`, `CGEvent` is posted asynchronously to the HID queue using `virtualKey: 49` (Space keyCode) with `keyboardSetUnicodeString` attached. Although the bridge re-verifies the frontmost app and `AXFocusedWindow` before every keystroke (aborting with `FOCUS_LOST`), a concurrent window switch during the ~6–24ms in-flight window of a single keystroke has been observed to deliver **1 leaked character** to the newly focused window. This remains an inherent limitation of the `CGEvent` fallback path in `foreground` mode. The primary `ax_selected_text` path (`background_strict` / `ax_action` `set_value`) and `cdp_action` do not use `CGEvent` and have 0 leaked characters. Do not use `CGEvent` fallback for sensitive targets (terminals, chats, or password fields — `Terminal`, `iTerm2`, `Warp`, `Alacritty`, `Kitty`, `Ghostty`, `WezTerm`, `Hyper`, and `Keychain Access` are hardcoded in `SENSITIVE_APP_BLOCKED`).
 - **Occlusion guard TOCTOU race & `move` scope:** Coordinate actions (`mouse_action` `click`/`double_click`/`drag`/`scroll` and `ax_action` `coordinateFallback`) verify `CGWindowListCopyWindowInfo` z-order right before posting `CGEvent` (requiring `windowId`). `mouse_action` `move` intentionally does **not** run the `verifyWindowTopmostAt` occlusion guard. Because the z-order check and the HID event dispatch are not atomic in macOS, a window appearing during the few milliseconds between `verifyWindowTopmostAt` and `CGEvent.post` is an inherent TOCTOU race.
 - **`verified: false` does not auto-fallback:** When `type_text` succeeds via `ax_selected_text` (`kAXSelectedTextAttribute` is settable and returns success) but read-back verification cannot confirm the text (`verified: false`), the bridge intentionally returns `{ method: "ax_selected_text", verified: false }` **without** falling back to `cgevent_unicode` so text is never double-typed.
-- **Headless Chrome `.app` focus handoff fallback:** When `chrome-headless-shell` is not installed and `cdp_session` falls back to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new` while another `Google Chrome` instance is already running, macOS LaunchServices may activate the existing `Google Chrome` window. Install `chrome-headless-shell` (e.g. `npx @puppeteer/browsers install chrome-headless-shell`) or set `MACOS_CONTROL_CDP_BROWSER_PATH` for strict zero-focus-interference.
+- **Headless Chrome `.app` focus handoff (strictly opt-in since v0.1.1):** Launching `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --headless=new` while another `Google Chrome` instance is already running can cause macOS LaunchServices to activate the existing `Google Chrome` window. In `background_strict` mode, `cdp_session` refuses to fall back to `Google Chrome.app` automatically (and also blocks `MACOS_CONTROL_CDP_BROWSER_PATH` if it resolves to a non-`chrome-headless-shell` binary such as `Google Chrome.app`), returning `CDP_BROWSER_NOT_FOUND` or `FOREGROUND_PERMISSION_REQUIRED`. To opt into `Google Chrome.app` fallback with reduced non-interference guarantees, explicitly set `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1` (or `MACOS_CONTROL_INPUT_MODE=foreground`). Native AX tools (`observe_window`, `ax_action`, `list_windows`, `capture_window`) continue working normally when the CDP backend is unavailable.
 - **Untested scenarios:**
   - **Telex IME active:** E2E tests ran with the `ABC` keyboard layout (`20/20` pass); `cgevent_unicode` with macOS Telex IME enabled has not been tested.
   - **Secondary / external displays:** `capture_window` + `mouse_action` (`image_pixels`) has been tested on the built-in Retina display (`1680x1050 @ 2.0x`); multi-monitor / external display scaling has not been tested.
@@ -94,7 +108,7 @@ npm run build
 - **macOS 14.0+ (Sonoma or later)** — required for `ScreenCaptureKit` (`SCScreenshotManager`).
 - **Node.js >= 22.0.0** — required for built-in global `WebSocket` and `fetch`.
 - **Swift toolchain** (`xcode-select --install` or Xcode) — required to compile `native/MacosControlBridge.swift`.
-- **Google Chrome** (optional, for `cdp_*` tools) — uses `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` (or `MACOS_CONTROL_CDP_CHROME_PATH`).
+- **`chrome-headless-shell` / Google Chrome** (optional, for `cdp_*` tools; native AX tools work without it) — discovers executable `chrome-headless-shell` on `PATH`, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/bin`, `~/.local/share/chrome-headless-shell`, `/Applications/chrome-headless-shell`, or optional Puppeteer/Playwright caches (validating symlinks via `realpath`). `MACOS_CONTROL_CDP_BROWSER_PATH` selects a binary path only and does **not** implicitly authorize non-`chrome-headless-shell` binaries in `background_strict`; `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1` (or `MACOS_CONTROL_INPUT_MODE=foreground`) is required to permit `Google Chrome.app` fallback.
 
 ## Build & Test
 

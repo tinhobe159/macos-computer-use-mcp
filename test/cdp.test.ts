@@ -1,19 +1,23 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import {
   CdpManager,
   assertLocalhostDebugUrl,
+  resolveChromeBinaryPath,
   validateNavigationUrl,
 } from "../src/cdp.js";
 import { NativeBridgeError } from "../src/native-bridge.js";
 import { CdpActionInputSchema, CdpSessionInputSchema } from "../src/schemas.js";
+import { createMacosControlServer } from "../src/server.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -143,6 +147,280 @@ describe("CDP unit validation", () => {
       (e: unknown) => e instanceof NativeBridgeError && e.code === "STALE_TARGET"
     );
   });
+
+  it("refuses Google Chrome.app fallback and explicit unsafe browser paths in background_strict unless fallback override is enabled", () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mcu-cdp-iso-"));
+    try {
+      const cleanHome = path.join(tmpRoot, "home");
+      mkdirSync(cleanHome, { recursive: true });
+      const fakeChromeApp = path.join(tmpRoot, "Google Chrome.app", "Contents", "MacOS", "Google Chrome");
+      mkdirSync(path.dirname(fakeChromeApp), { recursive: true });
+      writeFileSync(fakeChromeApp, "#!/bin/sh\nexit 0\n");
+      chmodSync(fakeChromeApp, 0o755);
+
+      // 1. Automatic discovery: Chrome.app present, chrome-headless-shell missing -> fail closed
+      assert.throws(
+        () =>
+          resolveChromeBinaryPath({
+            headless: true,
+            trustedMode: "background_strict",
+            env: { PATH: "" },
+            homeDir: cleanHome,
+            standardPaths: [],
+            appInstallDirs: [],
+            defaultChromePath: fakeChromeApp,
+          }),
+        (e: unknown) =>
+          e instanceof NativeBridgeError &&
+          e.code === "CDP_BROWSER_NOT_FOUND" &&
+          e.message.includes("chrome-headless-shell") &&
+          e.message.includes("MACOS_CONTROL_CDP_BROWSER_PATH") &&
+          e.message.includes("MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1")
+      );
+
+      // 2. Explicit MACOS_CONTROL_CDP_BROWSER_PATH pointing to Chrome.app -> blocked in background_strict
+      assert.throws(
+        () =>
+          resolveChromeBinaryPath({
+            headless: true,
+            trustedMode: "background_strict",
+            env: { PATH: "", MACOS_CONTROL_CDP_BROWSER_PATH: fakeChromeApp },
+            homeDir: cleanHome,
+            standardPaths: [],
+            appInstallDirs: [],
+            defaultChromePath: fakeChromeApp,
+          }),
+        (e: unknown) =>
+          e instanceof NativeBridgeError &&
+          e.code === "FOREGROUND_PERMISSION_REQUIRED" &&
+          e.message.includes("MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1")
+      );
+
+      // 3. Symlink named chrome-headless-shell pointing to Google Chrome.app -> blocked!
+      const spoofedDir = path.join(tmpRoot, "spoofed-bin");
+      mkdirSync(spoofedDir, { recursive: true });
+      const spoofedSymlink = path.join(spoofedDir, "chrome-headless-shell");
+      symlinkSync(fakeChromeApp, spoofedSymlink);
+
+      assert.throws(
+        () =>
+          resolveChromeBinaryPath({
+            headless: true,
+            trustedMode: "background_strict",
+            env: { PATH: spoofedDir },
+            homeDir: cleanHome,
+            standardPaths: [],
+            appInstallDirs: [],
+            defaultChromePath: fakeChromeApp,
+          }),
+        (e: unknown) => e instanceof NativeBridgeError && e.code === "CDP_BROWSER_NOT_FOUND"
+      );
+
+      assert.throws(
+        () =>
+          resolveChromeBinaryPath({
+            headless: true,
+            trustedMode: "background_strict",
+            env: { PATH: "", MACOS_CONTROL_CDP_BROWSER_PATH: spoofedSymlink },
+            homeDir: cleanHome,
+            standardPaths: [],
+            appInstallDirs: [],
+            defaultChromePath: fakeChromeApp,
+          }),
+        (e: unknown) => e instanceof NativeBridgeError && e.code === "FOREGROUND_PERMISSION_REQUIRED"
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("allows Chrome.app fallback only via trusted config and allows valid chrome-headless-shell symlinks", () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mcu-cdp-override-"));
+    try {
+      const cleanHome = path.join(tmpRoot, "home");
+      mkdirSync(cleanHome, { recursive: true });
+      const fakeChromeApp = path.join(tmpRoot, "Google Chrome.app", "Contents", "MacOS", "Google Chrome");
+      mkdirSync(path.dirname(fakeChromeApp), { recursive: true });
+      writeFileSync(fakeChromeApp, "#!/bin/sh\nexit 0\n");
+      chmodSync(fakeChromeApp, 0o755);
+
+      const fallbackAllowed = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "background_strict",
+        env: { PATH: "", MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK: "1" },
+        homeDir: cleanHome,
+        standardPaths: [],
+        appInstallDirs: [],
+        defaultChromePath: fakeChromeApp,
+      });
+      assert.equal(fallbackAllowed, fakeChromeApp);
+
+      const explicitChromeWithFallback = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "background_strict",
+        env: {
+          PATH: "",
+          MACOS_CONTROL_CDP_BROWSER_PATH: fakeChromeApp,
+          MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK: "1",
+        },
+        homeDir: cleanHome,
+        standardPaths: [],
+        appInstallDirs: [],
+        defaultChromePath: fakeChromeApp,
+      });
+      assert.equal(explicitChromeWithFallback, fakeChromeApp);
+
+      const foregroundAllowed = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "foreground",
+        env: { PATH: "" },
+        homeDir: cleanHome,
+        standardPaths: [],
+        appInstallDirs: [],
+        defaultChromePath: fakeChromeApp,
+      });
+      assert.equal(foregroundAllowed, fakeChromeApp);
+
+      // Valid chrome-headless-shell binary (even via symlink) is allowed in background_strict without fallback flag
+      const realShell = path.join(tmpRoot, "chrome-headless-shell");
+      writeFileSync(realShell, "#!/bin/sh\nexit 0\n");
+      chmodSync(realShell, 0o755);
+      const aliasedShell = path.join(tmpRoot, "custom-headless-alias");
+      symlinkSync(realShell, aliasedShell);
+
+      const resolvedShell = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "background_strict",
+        env: { PATH: "", MACOS_CONTROL_CDP_BROWSER_PATH: aliasedShell },
+        homeDir: cleanHome,
+        standardPaths: [],
+        appInstallDirs: [],
+        defaultChromePath: fakeChromeApp,
+      });
+      assert.equal(resolvedShell, aliasedShell);
+
+      assert.throws(
+        () =>
+          resolveChromeBinaryPath({
+            headless: true,
+            trustedMode: "background_strict",
+            env: { PATH: "", MACOS_CONTROL_CDP_BROWSER_PATH: path.join(tmpRoot, "missing-bin") },
+            homeDir: cleanHome,
+            standardPaths: [],
+            appInstallDirs: [],
+            defaultChromePath: fakeChromeApp,
+          }),
+        (e: unknown) => e instanceof NativeBridgeError && e.code === "CDP_BROWSER_NOT_FOUND"
+      );
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("discovers portable chrome-headless-shell on clean machine via PATH or ~/.local/bin without Puppeteer/Playwright cache", () => {
+    const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "mcu-cdp-portable-"));
+    try {
+      const cleanHome = path.join(tmpRoot, "home");
+      const pathBinDir = path.join(tmpRoot, "path-bin");
+      const localBinDir = path.join(cleanHome, ".local", "bin");
+      mkdirSync(pathBinDir, { recursive: true });
+      mkdirSync(localBinDir, { recursive: true });
+
+      // Non-executable directory/file in earlier PATH entry must be ignored
+      const badDir = path.join(tmpRoot, "bad-bin");
+      mkdirSync(path.join(badDir, "chrome-headless-shell"), { recursive: true });
+
+      const pathShell = path.join(pathBinDir, "chrome-headless-shell");
+      writeFileSync(pathShell, "#!/bin/sh\nexit 0\n");
+      chmodSync(pathShell, 0o755);
+
+      const fromPath = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "background_strict",
+        env: { PATH: `${badDir}${path.delimiter}${pathBinDir}` },
+        homeDir: cleanHome,
+        standardPaths: [path.join(cleanHome, ".local", "bin", "chrome-headless-shell")],
+        appInstallDirs: [],
+        defaultChromePath: path.join(tmpRoot, "missing-chrome"),
+      });
+      assert.equal(fromPath, pathShell);
+
+      const localShell = path.join(localBinDir, "chrome-headless-shell");
+      writeFileSync(localShell, "#!/bin/sh\nexit 0\n");
+      chmodSync(localShell, 0o755);
+
+      const fromLocalBin = resolveChromeBinaryPath({
+        headless: true,
+        trustedMode: "background_strict",
+        env: { PATH: "" },
+        homeDir: cleanHome,
+        standardPaths: [localShell],
+        appInstallDirs: [],
+        defaultChromePath: path.join(tmpRoot, "missing-chrome"),
+      });
+      assert.equal(fromLocalBin, localShell);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Native AX availability when CDP backend is unavailable", () => {
+  it("returns CDP_BROWSER_NOT_FOUND on cdp_session(start) deterministically while native window/AX tools continue working", async () => {
+    const cleanHome = mkdtempSync(path.join(os.tmpdir(), "mcu-no-cdp-home-"));
+    const prevAllowlist = process.env.MACOS_CONTROL_ALLOWLIST;
+    const prevMode = process.env.MACOS_CONTROL_INPUT_MODE;
+    const prevBridgePath = process.env.MACOS_CONTROL_BRIDGE_PATH;
+    process.env.MACOS_CONTROL_ALLOWLIST = "Finder,TextEdit";
+    process.env.MACOS_CONTROL_INPUT_MODE = "background_strict";
+    process.env.MACOS_CONTROL_BRIDGE_PATH = path.resolve(process.cwd(), "bin", "macos-control-bridge");
+
+    const cdpManager = new CdpManager({
+      resolutionOptions: {
+        env: { PATH: "" },
+        homeDir: cleanHome,
+        standardPaths: [],
+        appInstallDirs: [],
+        defaultChromePath: path.join(cleanHome, "missing-chrome"),
+      },
+    });
+    const server = createMacosControlServer({ cdpManager });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "p1-no-cdp-e2e", version: "1.0.0" }, { capabilities: {} });
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    try {
+      const cdpRes = await client.callTool({ name: "cdp_session", arguments: { action: "start" } });
+      assert.equal(Boolean(cdpRes.isError), true);
+      const errText = (cdpRes.content as Array<{ text: string }>)[0].text;
+      assert.ok(errText.includes("CDP_BROWSER_NOT_FOUND"), `Expected CDP_BROWSER_NOT_FOUND, got: ${errText}`);
+      assert.ok(errText.includes("chrome-headless-shell"), `Expected install guidance, got: ${errText}`);
+
+      const winRes = await client.callTool({ name: "list_windows", arguments: {} });
+      assert.equal(Boolean(winRes.isError), false);
+      const winData = JSON.parse((winRes.content as Array<{ text: string }>)[0].text) as {
+        windows: Array<{ windowId: number }>;
+      };
+      assert.ok(Array.isArray(winData.windows));
+      if (winData.windows.length > 0) {
+        const obsRes = await client.callTool({
+          name: "observe_window",
+          arguments: { windowId: winData.windows[0].windowId, maxDepth: 2, maxNodes: 20 },
+        });
+        assert.equal(Boolean(obsRes.isError), false);
+      }
+    } finally {
+      if (prevAllowlist === undefined) delete process.env.MACOS_CONTROL_ALLOWLIST;
+      else process.env.MACOS_CONTROL_ALLOWLIST = prevAllowlist;
+      if (prevMode === undefined) delete process.env.MACOS_CONTROL_INPUT_MODE;
+      else process.env.MACOS_CONTROL_INPUT_MODE = prevMode;
+      if (prevBridgePath === undefined) delete process.env.MACOS_CONTROL_BRIDGE_PATH;
+      else process.env.MACOS_CONTROL_BRIDGE_PATH = prevBridgePath;
+      await client.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(cleanHome, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("CDP full lifecycle & real MCP client E2E", () => {
@@ -152,7 +430,7 @@ describe("CDP full lifecycle & real MCP client E2E", () => {
     await new Promise((r) => setTimeout(r, 250));
 
     const transport = new StdioClientTransport({
-      command: "node",
+      command: process.execPath,
       args: [path.resolve(process.cwd(), "dist", "index.js")],
       env: { ...process.env, MACOS_CONTROL_ALLOWLIST: "TextEdit" },
     });

@@ -92,12 +92,12 @@ async function getAllowedWindows(): Promise<NativeWindowInfo[]> {
   return res.windows.filter((win) => checkAppAccess(win.appName, win.bundleId, allowlist).allowed);
 }
 
-export function createMacosControlServer(): McpServer {
+export function createMacosControlServer(options: { cdpManager?: CdpManager } = {}): McpServer {
   const server = new McpServer({
     name: "macos-computer-use-mcp",
-    version: "0.1.0",
+    version: "0.1.1",
   });
-  const cdpManager = new CdpManager();
+  const cdpManager = options.cdpManager ?? new CdpManager();
 
   // Serialize desktop-mutating actions (focus, mouse, keyboard, clipboard, ax_action)
   // so concurrent tool calls cannot interleave input or corrupt clipboard state.
@@ -577,7 +577,7 @@ export function createMacosControlServer(): McpServer {
                 "headless=false is forbidden in 'background_strict' mode unless MACOS_CONTROL_CDP_ALLOW_HEADFUL=1 is set."
               );
             }
-            data = await cdpManager.startSession({ url: args.url, headless: args.headless });
+            data = await cdpManager.startSession({ url: args.url, headless: args.headless, trustedMode });
             break;
           }
           case "close":

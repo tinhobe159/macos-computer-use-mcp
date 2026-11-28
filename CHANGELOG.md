@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-11-28
+
+### Changed
+- **Strict browser isolation in `background_strict`:** `resolveChromeBinaryPath` no longer falls back automatically to `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` when `chrome-headless-shell` is missing, and separates binary selection (`MACOS_CONTROL_CDP_BROWSER_PATH`) from risky permission: pointing `MACOS_CONTROL_CDP_BROWSER_PATH` at `Google Chrome.app` (or any non-`chrome-headless-shell` binary, including via symlinks) is blocked in `background_strict` unless `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1` or `MACOS_CONTROL_INPUT_MODE=foreground` is set.
+- **Explicit trusted fallback configuration:** Fallback to `Google Chrome.app` is now permitted only via explicit `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1` or `MACOS_CONTROL_INPUT_MODE=foreground`.
+- **Portable binary discovery:** `findHeadlessShellBinary` now searches `PATH` directories, `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/bin`, `~/.local/share/chrome-headless-shell`, and `/Applications/chrome-headless-shell` (verifying executable files via `stat` + `X_OK`) before optional Puppeteer/Playwright caches, so clean machines do not implicitly depend on developer caches.
+- **Actionable `CDP_BROWSER_NOT_FOUND` errors:** Missing-backend errors now include clear instructions for installing `chrome-headless-shell`, setting `MACOS_CONTROL_CDP_BROWSER_PATH`, or opting into `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`.
+
+### Added
+- **Regression tests (`test/cdp.test.ts`):** Coverage for strict missing-backend rejection in `background_strict`, trusted override flags (`MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`, `MACOS_CONTROL_INPUT_MODE=foreground`, `MACOS_CONTROL_CDP_BROWSER_PATH`), portable clean-machine discovery without Puppeteer/Playwright caches, and native AX tool availability (`list_windows`, `observe_window`) when the CDP backend is unavailable.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added
