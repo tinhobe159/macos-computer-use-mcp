@@ -1,0 +1,55 @@
+{
+  "name": "macos-computer-use-mcp",
+  "version": "0.1.0",
+  "description": "Reliable, background-first macOS Computer Use MCP server using TypeScript (AX + CDP) and a native Swift CLI bridge",
+  "license": "MIT",
+  "author": "Hoang Quan <tinhobe159@gmail.com>",
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "macos",
+    "computer-use",
+    "accessibility",
+    "cdp",
+    "automation"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "os": [
+    "darwin"
+  ],
+  "files": [
+    "dist",
+    "native",
+    "scripts",
+    "README.md",
+    "LICENSE",
+    "SECURITY.md",
+    "CHANGELOG.md"
+  ],
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "macos-computer-use-mcp": "dist/index.js"
+  },
+  "scripts": {
+    "build:native": "bash scripts/build-native.sh",
+    "build:ts": "tsc",
+    "build": "npm run build:native && npm run build:ts",
+    "test": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/*.test.js",
+    "test:ci": "tsc -p tsconfig.test.json && node --test dist-test/test/security.test.js dist-test/test/schemas.test.js && node --test --test-name-pattern=\"CDP unit validation\" dist-test/test/cdp.test.js",
+    "test:e2e": "node test/e2e/p0-acceptance.mjs",
+    "test:e2e:p15": "node test/e2e/phase15-verify.mjs",
+    "test:e2e:p2": "node test/e2e/p2-accessibility.mjs",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.7.3"
+  }
+}
