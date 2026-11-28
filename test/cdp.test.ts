@@ -517,7 +517,9 @@ describe("CDP full lifecycle & real MCP client E2E", () => {
 
       const txtData = JSON.parse(((await client.callTool({ name: "cdp_action", arguments: { sessionId, action: "text_input", selector: "#inp", text: "MCP_OK" } })).content as Array<{ text: string }>)[0].text);
       assert.equal(txtData.resultCode, "VERIFIED_SUCCESS");
-      assert.ok(txtData.details.title.includes("t=MCP_OK;"));
+      assert.equal(txtData.verified, true);
+      assert.ok(txtData.details.title.includes("t=[REDACTED];"));
+      assert.equal(JSON.stringify(txtData).includes("MCP_OK"), false);
 
       const keyData = JSON.parse(((await client.callTool({ name: "cdp_action", arguments: { sessionId, action: "key_press", key: "k", modifiers: ["cmd"] } })).content as Array<{ text: string }>)[0].text);
       assert.equal(keyData.resultCode, "VERIFIED_SUCCESS");

@@ -15,6 +15,7 @@ macos-computer-use-mcp/
 │   ├── index.ts                   # MCP stdio entrypoint
 │   ├── server.ts                  # MCP tool registration (12 tools)
 │   ├── cdp.ts                     # Isolated background Chrome CDP manager
+│   ├── receipt.ts                 # Unified Action Receipt normalization & secret redaction
 │   ├── security.ts                # Allowlist, sensitive-app blocklist, input mode policy, coordinates
 │   ├── native-bridge.ts           # Subprocess wrapper & structured error mapping
 │   └── schemas.ts                 # Zod input validation schemas
@@ -54,7 +55,7 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 4. `mouse_action` — `click`, `double_click`, `move`, `drag`, `scroll` via `CGEvent`. Supports `coordinateSpace: "window"` (macOS points), `"image_pixels"` (raw PNG pixels from `capture_window`, automatically divided by `scaleFactor`), and `"screen"`. Blocked in `background_strict`.
 5. `keyboard_action` — `type_text` (prefers direct Accessibility `kAXSelectedTextAttribute` injection with read-back verification, falling back to `CGEvent` Unicode keystrokes only when the focused element does not support AX; returns `method` and `verified`), `paste_text` (clipboard-safe `NSPasteboard` + `Cmd+V` preserving all item types and checking `changeCount`), and `key_press`. Blocked in `background_strict`.
 6. `observe_window` — Traverses the native `AXUIElement` tree of an allowlisted window (`maxDepth`, `maxNodes`, `maxPayloadBytes` bounded) and returns a `snapshotId`, UI state, and elements (`elementId`, `role`, `label`, `value`, `bounds`, `actions`).
-7. `ax_action` — Performs semantic AX actions (`press`, `focus`, `set_value`, `increment`, `decrement`, `show_menu`, `confirm`, `cancel`) by `snapshotId` + `elementId` with stale-target protection, read-back verification, and `resultCode` (`VERIFIED_SUCCESS`, `ACTION_DISPATCHED_UNVERIFIED`, `USER_INTERFERENCE_DETECTED`, `BACKGROUND_INPUT_UNSUPPORTED`, `FOREGROUND_PERMISSION_REQUIRED`).
+7. `ax_action` — Performs semantic AX actions (`press`, `focus`, `set_value`, `increment`, `decrement`, `show_menu`, `confirm`, `cancel`) by `snapshotId` + `elementId` with stale-target protection, read-back verification, and Unified Action Receipt (`executionStatus`, `verificationStatus`, `resultCode`, `actionId`, `backend`, `target`, `durationMs`, `evidence`, advisory `safeToRetry`).
 8. `cdp_session` — Manages an isolated background Chrome CDP session (`start`, `close`, `status`, `list_tabs`, `new_tab`, `select_tab`, `close_tab`) using a temp `--user-data-dir` and `127.0.0.1` ephemeral port (`headless: true` default; `headless: false` requires `MACOS_CONTROL_CDP_ALLOW_HEADFUL=1`). In `background_strict`, requires `chrome-headless-shell` (or explicit `MACOS_CONTROL_CDP_BROWSER_PATH` / `MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1`).
 9. `cdp_navigate` — Navigates a managed CDP tab to `http://`, `https://`, or `about:` URLs (`file://` disabled unless `MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1`).
 10. `cdp_observe` — Inspects interactive DOM elements (`elementId`, `tag`, `role`, `label`, `value`, `selector`, `bounds`) in a managed CDP tab.

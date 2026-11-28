@@ -47,6 +47,7 @@ export interface CdpActionResult {
     url: string;
     title: string;
     changedFields: string[];
+    isPasswordField?: boolean;
   };
 }
 
@@ -68,6 +69,7 @@ interface DomFingerprint {
   selectorValue: string;
   selectorScrollTop: number;
   selectorScrollLeft: number;
+  isPasswordField: boolean;
 }
 
 const CDP_MODIFIER_BITS: Record<string, number> = {
@@ -860,7 +862,8 @@ export class CdpManager {
           activeValue: active && typeof active.value === 'string' ? active.value : '',
           selectorValue: target && typeof target.value === 'string' ? target.value : '',
           selectorScrollTop: target ? Math.round(target.scrollTop) : 0,
-          selectorScrollLeft: target ? Math.round(target.scrollLeft) : 0
+          selectorScrollLeft: target ? Math.round(target.scrollLeft) : 0,
+          isPasswordField: Boolean((target && target.type === 'password') || (active && active.type === 'password'))
         };
       })()`,
       returnByValue: true,
@@ -876,6 +879,7 @@ export class CdpManager {
         selectorValue: "",
         selectorScrollTop: 0,
         selectorScrollLeft: 0,
+        isPasswordField: false,
       }
     );
   }
@@ -1108,6 +1112,7 @@ export class CdpManager {
         url: post.url,
         title: post.title,
         changedFields,
+        ...(pre.isPasswordField || post.isPasswordField ? { isPasswordField: true } : {}),
       },
     };
     });

@@ -27,6 +27,12 @@ import {
   runNativeBridge,
 } from "./native-bridge.js";
 import {
+  type ExecutionPhase,
+  buildActionErrorReceipt,
+  buildActionReceipt,
+  redactSensitiveText,
+} from "./receipt.js";
+import {
   checkAppAccess,
   checkInputPolicy,
   parseAllowlist,
@@ -76,13 +82,13 @@ function formatToolError(err: unknown) {
   if (err instanceof NativeBridgeError) {
     return {
       isError: true as const,
-      content: [{ type: "text" as const, text: `[${err.code}] ${err.message}` }],
+      content: [{ type: "text" as const, text: `[${err.code}] ${redactSensitiveText(err.message)}` }],
     };
   }
   const message = err instanceof Error ? err.message : String(err);
   return {
     isError: true as const,
-    content: [{ type: "text" as const, text: message }],
+    content: [{ type: "text" as const, text: redactSensitiveText(message) }],
   };
 }
 
@@ -95,7 +101,7 @@ async function getAllowedWindows(): Promise<NativeWindowInfo[]> {
 export function createMacosControlServer(options: { cdpManager?: CdpManager } = {}): McpServer {
   const server = new McpServer({
     name: "macos-computer-use-mcp",
-    version: "0.1.1",
+    version: "0.2.0",
   });
   const cdpManager = options.cdpManager ?? new CdpManager();
 
@@ -223,10 +229,17 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "focus_app",
     {
       description:
-        "[Foreground-only: blocked in background_strict] Bring an allowlisted target application to the foreground. Requires trusted MACOS_CONTROL_INPUT_MODE=foreground.",
+        "[Foreground-only: blocked in background_strict] Bring an allowlisted target application to the foreground. Requires trusted MACOS_CONTROL_INPUT_MODE=foreground. Returns a unified action receipt (executionStatus, verificationStatus, resultCode, evidence).",
       inputSchema: FocusAppInputSchema,
     },
     async (args) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const target = {
+        ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
+        ...(args.appName !== undefined ? { appName: args.appName } : {}),
+        ...(args.bundleId !== undefined ? { bundleId: args.bundleId } : {}),
+      };
       try {
         enforceInputPolicy({ requiresForeground: true, requestedMode: args.inputMode });
         const allowlist = requireAllowlist();
@@ -248,12 +261,38 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           bridgeArgs.push("--app-name", args.appName);
         }
 
+        executionPhase = "in_flight";
         const result = await withInputLock(() => runNativeBridge<NativeFocusResult>(bridgeArgs));
+        const receipt = buildActionReceipt({
+          backend: "foreground",
+          action: "focus_app",
+          target: { ...target, appName: result.appName, bundleId: result.bundleId },
+          startedAtMs,
+          executionStatus: "dispatched",
+          verificationStatus: result.activated ? "passed" : "failed",
+          resultCode: result.activated ? "VERIFIED_SUCCESS" : "ACTION_DISPATCHED_UNVERIFIED",
+          evidence: {
+            method: "nsrunningapplication_activate",
+            activeApp: result.appName,
+          },
+          legacyPayload: result,
+        });
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }],
         };
       } catch (err) {
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "foreground",
+          action: "focus_app",
+          target,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );
@@ -262,10 +301,17 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "mouse_action",
     {
       description:
-        "[Foreground-only: blocked in background_strict; use ax_action or cdp_action for background] Perform a global HID mouse action (click, double_click, move, drag, scroll). Requires trusted MACOS_CONTROL_INPUT_MODE=foreground.",
+        "[Foreground-only: blocked in background_strict; use ax_action or cdp_action for background] Perform a global HID mouse action (click, double_click, move, drag, scroll). Requires trusted MACOS_CONTROL_INPUT_MODE=foreground. Returns a unified action receipt (verificationStatus='not_run' because HID mouse events have no read-back).",
       inputSchema: MouseActionInputSchema,
     },
     async (args) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const target = {
+        ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
+        x: args.x,
+        y: args.y,
+      };
       try {
         enforceInputPolicy({
           requiresForeground: true,
@@ -297,12 +343,38 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           bridgeArgs.push("--delta-x", String(args.deltaX), "--delta-y", String(args.deltaY));
         }
 
+        executionPhase = "in_flight";
         const result = await withInputLock(() => runNativeBridge<NativeMouseResult>(bridgeArgs));
+        const receipt = buildActionReceipt({
+          backend: "foreground",
+          action: args.action,
+          target,
+          startedAtMs,
+          executionStatus: "dispatched",
+          verificationStatus: "not_run",
+          resultCode: "ACTION_DISPATCHED_UNVERIFIED",
+          evidence: {
+            method: "cgevent_mouse",
+            activeApp: result.activeApp,
+          },
+          legacyPayload: result,
+        });
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }],
         };
       } catch (err) {
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "foreground",
+          action: args.action,
+          target,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );
@@ -311,10 +383,18 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "keyboard_action",
     {
       description:
-        "[Foreground-only: blocked in background_strict; use ax_action(set_value) or cdp_action(text_input/key_press) for background] Perform a foreground keyboard action (paste_text, type_text, or key_press). Requires trusted MACOS_CONTROL_INPUT_MODE=foreground.",
+        "[Foreground-only: blocked in background_strict; use ax_action(set_value) or cdp_action(text_input/key_press) for background] Perform a foreground keyboard action (paste_text, type_text, or key_press). Requires trusted MACOS_CONTROL_INPUT_MODE=foreground. Returns a unified action receipt with redacted evidence.",
       inputSchema: KeyboardActionInputSchema,
     },
     async (args) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const target = {
+        ...(args.windowId !== undefined ? { windowId: args.windowId } : {}),
+      };
+      const effectiveAction =
+        args.action === "type_text" && args.paste ? "paste_text" : args.action;
+      const extraSecrets = args.text ? [args.text] : [];
       try {
         enforceInputPolicy({
           requiresForeground: true,
@@ -322,8 +402,6 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           unsupportedInBackground: true,
         });
         requireAllowlist();
-        const effectiveAction =
-          args.action === "type_text" && args.paste ? "paste_text" : args.action;
         const bridgeArgs = ["keyboard", "--action", effectiveAction];
 
         if (args.windowId !== undefined) {
@@ -342,12 +420,40 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           }
         }
 
+        executionPhase = "in_flight";
         const result = await withInputLock(() => runNativeBridge<NativeKeyboardResult>(bridgeArgs));
+        const receipt = buildActionReceipt({
+          backend: "foreground",
+          action: effectiveAction,
+          target,
+          startedAtMs,
+          executionStatus: "dispatched",
+          verificationStatus: result.verified ? "passed" : "inconclusive",
+          resultCode: result.verified ? "VERIFIED_SUCCESS" : "ACTION_DISPATCHED_UNVERIFIED",
+          evidence: {
+            method: result.method,
+            activeApp: result.activeApp,
+          },
+          extraSecrets,
+          legacyPayload: result,
+        });
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }],
         };
       } catch (err) {
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "foreground",
+          action: effectiveAction,
+          target,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+          extraSecrets,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );
@@ -464,10 +570,21 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "ax_action",
     {
       description:
-        "[Background-safe for press, set_value, increment, decrement, confirm, cancel; focus, show_menu, and coordinateFallback are blocked in background_strict] Perform a semantic Accessibility action on an elementId from observe_window with stale-snapshot protection and read-back verification.",
+        "[Background-safe for press, set_value, increment, decrement, confirm, cancel; focus, show_menu, and coordinateFallback are blocked in background_strict] Perform a semantic Accessibility action on an elementId from observe_window with stale-snapshot protection, read-back verification, and unified action receipt.",
       inputSchema: AXActionInputSchema,
     },
     async (args, extra) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const snap = snapshots.get(args.snapshotId);
+      const storedTarget = snap?.elements.get(args.elementId);
+      let receiptTarget = {
+        snapshotId: args.snapshotId,
+        elementId: args.elementId,
+        ...(snap ? { windowId: snap.windowId } : {}),
+        ...(storedTarget ? { role: storedTarget.role, label: storedTarget.label } : {}),
+      };
+      const extraSecrets = args.text ? [args.text] : [];
       try {
         const trustedMode = enforceInputPolicy({
           requiresForeground: false,
@@ -478,7 +595,6 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
         const now = Date.now();
         pruneSnapshots(now);
 
-        const snap = snapshots.get(args.snapshotId);
         if (!snap) {
           throw new NativeBridgeError(
             "STALE_SNAPSHOT",
@@ -491,8 +607,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
             `Snapshot '${args.snapshotId}' is superseded by a newer snapshot for window ${snap.windowId}. Use the latest snapshotId.`
           );
         }
-        const target = snap.elements.get(args.elementId);
-        if (!target) {
+        if (!storedTarget) {
           throw new NativeBridgeError(
             "ELEMENT_NOT_FOUND",
             `Element '${args.elementId}' does not exist in snapshot '${args.snapshotId}'.`
@@ -506,19 +621,20 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           "--action",
           args.action,
           "--ax-path",
-          target.axPath.join(","),
+          storedTarget.axPath.join(","),
           "--expected-role",
-          target.role,
+          storedTarget.role,
           "--coord-fallback",
           String(trustedMode === "foreground" ? args.coordinateFallback : false),
         ];
-        if (target.label) {
-          bridgeArgs.push("--expected-label", target.label);
+        if (storedTarget.label) {
+          bridgeArgs.push("--expected-label", storedTarget.label);
         }
         if (args.action === "set_value" && args.text !== undefined) {
           bridgeArgs.push("--text", args.text);
         }
 
+        executionPhase = "in_flight";
         const result = await withInputLock(() =>
           runNativeBridge<NativeAXActionResult>(bridgeArgs, {
             signal: extra?.signal,
@@ -526,31 +642,56 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           })
         );
 
+        const resultCode =
+          result.resultCode ?? (result.verified ? "VERIFIED_SUCCESS" : "ACTION_DISPATCHED_UNVERIFIED");
+        const executionStatus =
+          resultCode === "USER_INTERFERENCE_DETECTED"
+            ? "blocked"
+            : result.status === "failed"
+              ? "failed"
+              : "dispatched";
+        const verificationStatus =
+          executionStatus === "blocked"
+            ? "not_run"
+            : resultCode === "VERIFIED_SUCCESS" || result.status === "verified"
+              ? "passed"
+              : result.status === "failed"
+                ? "failed"
+                : "inconclusive";
+
+        const receipt = buildActionReceipt({
+          backend: "ax",
+          action: args.action,
+          target: receiptTarget,
+          startedAtMs,
+          executionStatus,
+          verificationStatus,
+          resultCode,
+          evidence: {
+            method: result.method,
+            valueMatched: result.verified,
+          },
+          extraSecrets,
+          legacyPayload: result,
+        });
+
         return {
-          content: [{ type: "text", text: JSON.stringify(result, null, 2) }],
+          content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }],
         };
       } catch (err) {
-        if (err instanceof NativeBridgeError) {
-          return {
-            isError: true as const,
-            content: [
-              {
-                type: "text" as const,
-                text: JSON.stringify(
-                  {
-                    ok: false,
-                    status: "failed",
-                    code: err.code,
-                    error: err.message,
-                  },
-                  null,
-                  2
-                ),
-              },
-            ],
-          };
-        }
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "ax",
+          action: args.action,
+          target: receiptTarget,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+          extraSecrets,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );
@@ -610,20 +751,54 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "cdp_navigate",
     {
       description:
-        "[Background-safe] Navigate a managed CDP tab to http/https/about URLs (file:// disabled by default unless MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1) without activating or bringing it to front.",
+        "[Background-safe] Navigate a managed CDP tab to http/https/about URLs (file:// disabled by default unless MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1) without activating or bringing it to front. Returns a unified action receipt.",
       inputSchema: CdpNavigateInputSchema,
     },
     async (args) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const target = {
+        ...(args.sessionId !== undefined ? { sessionId: args.sessionId } : {}),
+        ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
+        url: args.url,
+      };
       try {
         enforceInputPolicy({ requiresForeground: false, requestedMode: args.inputMode });
+        executionPhase = "in_flight";
         const result = await cdpManager.navigate({
           sessionId: args.sessionId,
           tabId: args.tabId,
           url: args.url,
         });
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        const receipt = buildActionReceipt({
+          backend: "cdp",
+          action: "navigate",
+          target: { ...target, sessionId: result.sessionId, tabId: result.tabId },
+          startedAtMs,
+          executionStatus: "dispatched",
+          verificationStatus: result.verified ? "passed" : "inconclusive",
+          resultCode: result.resultCode,
+          evidence: {
+            method: "cdp_page_navigate",
+            url: result.url,
+            title: result.title,
+          },
+          legacyPayload: result,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }] };
       } catch (err) {
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "cdp",
+          action: "navigate",
+          target,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );
@@ -675,12 +850,23 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "cdp_action",
     {
       description:
-        "[Background-safe] Perform background CDP input (click, double_click, text_input, key_press, scroll, drag_and_drop) on a managed Chrome tab without moving the OS mouse or stealing focus. Returns VERIFIED_SUCCESS or ACTION_DISPATCHED_UNVERIFIED; never falls back to global HID.",
+        "[Background-safe] Perform background CDP input (click, double_click, text_input, key_press, scroll, drag_and_drop) on a managed Chrome tab without moving the OS mouse or stealing focus. Returns a unified action receipt (executionStatus, verificationStatus, resultCode, evidence); never falls back to global HID.",
       inputSchema: CdpActionInputSchema,
     },
     async (args) => {
+      const startedAtMs = Date.now();
+      let executionPhase: ExecutionPhase = "pre_dispatch";
+      const target = {
+        ...(args.sessionId !== undefined ? { sessionId: args.sessionId } : {}),
+        ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
+        ...(args.selector !== undefined ? { selector: args.selector } : {}),
+        ...(args.x !== undefined ? { x: args.x } : {}),
+        ...(args.y !== undefined ? { y: args.y } : {}),
+      };
+      const extraSecrets = args.text ? [args.text] : [];
       try {
         enforceInputPolicy({ requiresForeground: false, requestedMode: args.inputMode });
+        executionPhase = "in_flight";
         const result = await cdpManager.act({
           sessionId: args.sessionId,
           tabId: args.tabId,
@@ -696,9 +882,39 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           deltaX: args.deltaX,
           deltaY: args.deltaY,
         });
-        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+        const receipt = buildActionReceipt({
+          backend: "cdp",
+          action: args.action,
+          target: { ...target, sessionId: result.sessionId, tabId: result.tabId },
+          startedAtMs,
+          executionStatus: "dispatched",
+          verificationStatus: result.verified ? "passed" : "inconclusive",
+          resultCode: result.resultCode,
+          evidence: {
+            method: "cdp_input_dispatch",
+            url: result.details.url,
+            title: result.details.title,
+            changedFields: result.details.changedFields,
+          },
+          extraSecrets,
+          sensitiveOverride: result.details.isPasswordField,
+          legacyPayload: result,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }] };
       } catch (err) {
-        return formatToolError(err);
+        const errReceipt = buildActionErrorReceipt({
+          backend: "cdp",
+          action: args.action,
+          target,
+          startedAtMs,
+          error: err,
+          phase: executionPhase,
+          extraSecrets,
+        });
+        return {
+          isError: true as const,
+          content: [{ type: "text" as const, text: JSON.stringify(errReceipt, null, 2) }],
+        };
       }
     }
   );

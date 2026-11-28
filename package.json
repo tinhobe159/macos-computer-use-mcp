@@ -1,6 +1,6 @@
 {
   "name": "macos-computer-use-mcp",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Reliable, background-first macOS Computer Use MCP server using TypeScript (AX + CDP) and a native Swift CLI bridge",
   "license": "MIT",
   "author": "Hoang Quan <tinhobe159@gmail.com>",
@@ -38,7 +38,7 @@
     "build:ts": "tsc",
     "build": "npm run build:native && npm run build:ts",
     "test": "tsc -p tsconfig.test.json && node --test --test-concurrency=1 dist-test/test/*.test.js",
-    "test:ci": "tsc -p tsconfig.test.json && node --test dist-test/test/security.test.js dist-test/test/schemas.test.js && node --test --test-name-pattern=\"CDP unit validation\" dist-test/test/cdp.test.js",
+    "test:ci": "tsc -p tsconfig.test.json && node --test dist-test/test/security.test.js dist-test/test/schemas.test.js && node --test --test-name-pattern=\"CDP unit validation\" dist-test/test/cdp.test.js && node --test --test-name-pattern=\"Unified Action Receipt unit & redaction|returns structured blocked and unknown receipts\" dist-test/test/receipt.test.js",
     "test:e2e": "node test/e2e/p0-acceptance.mjs",
     "test:e2e:p15": "node test/e2e/phase15-verify.mjs",
     "test:e2e:p2": "node test/e2e/p2-accessibility.mjs",
