@@ -42,6 +42,8 @@
     "test:e2e": "node test/e2e/p0-acceptance.mjs",
     "test:e2e:p15": "node test/e2e/phase15-verify.mjs",
     "test:e2e:p2": "node test/e2e/p2-accessibility.mjs",
+    "benchmark:non-interference": "node scripts/benchmark-non-interference.mjs",
+    "benchmark:concurrent-manual": "node scripts/benchmark-concurrent-manual.mjs",
     "start": "node dist/index.js"
   },
   "dependencies": {
