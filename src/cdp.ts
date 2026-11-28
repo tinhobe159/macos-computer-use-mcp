@@ -1,9 +1,19 @@
 import { type ChildProcess, spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { NativeBridgeError } from "./native-bridge.js";
-import type { ActionResultCode } from "./security.js";
+import { type ActionResultCode, type InputMode, resolveTrustedInputMode } from "./security.js";
 
 const DEFAULT_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const BASE_NAV_PROTOCOLS = new Set(["http:", "https:", "about:"]);
@@ -133,6 +143,27 @@ export function assertLocalhostDebugUrl(wsUrl: string): void {
   }
 }
 
+function isExecutableFile(filePath: string): boolean {
+  if (!existsSync(filePath)) return false;
+  try {
+    if (!statSync(filePath).isFile()) return false;
+    accessSync(filePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isHeadlessShellBinary(filePath: string): boolean {
+  if (!isExecutableFile(filePath)) return false;
+  try {
+    const resolved = realpathSync(filePath);
+    return path.basename(resolved) === "chrome-headless-shell" && !resolved.includes(".app/Contents/MacOS/");
+  } catch {
+    return false;
+  }
+}
+
 function findHeadlessShellInDir(baseDir: string, prefixFilter?: string): string | null {
   if (!existsSync(baseDir)) return null;
   try {
@@ -144,11 +175,11 @@ function findHeadlessShellInDir(baseDir: string, prefixFilter?: string): string 
     for (const entry of entries) {
       const level1 = path.join(baseDir, entry);
       const direct = path.join(level1, "chrome-headless-shell");
-      if (existsSync(direct)) return direct;
+      if (isHeadlessShellBinary(direct)) return direct;
       for (const sub of readdirSync(level1, { withFileTypes: true })) {
         if (!sub.isDirectory()) continue;
         const nested = path.join(level1, sub.name, "chrome-headless-shell");
-        if (existsSync(nested)) return nested;
+        if (isHeadlessShellBinary(nested)) return nested;
       }
     }
   } catch {
@@ -157,38 +188,113 @@ function findHeadlessShellInDir(baseDir: string, prefixFilter?: string): string 
   return null;
 }
 
-function findHeadlessShellBinary(): string | null {
-  for (const binPath of ["/opt/homebrew/bin/chrome-headless-shell", "/usr/local/bin/chrome-headless-shell"]) {
-    if (existsSync(binPath)) return binPath;
+function findHeadlessShellBinary(options: {
+  env: NodeJS.ProcessEnv;
+  homeDir: string;
+  standardPaths?: string[];
+  appInstallDirs?: string[];
+}): string | null {
+  const pathDirs = (options.env.PATH ?? "")
+    .split(path.delimiter)
+    .map((dir) => dir.trim())
+    .filter((dir) => dir.length > 0);
+
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, "chrome-headless-shell");
+    if (isHeadlessShellBinary(candidate)) return candidate;
   }
-  const home = os.homedir();
-  return (
-    findHeadlessShellInDir(path.join(home, ".cache", "puppeteer", "chrome-headless-shell")) ??
-    findHeadlessShellInDir(path.join(home, "Library", "Caches", "ms-playwright"), "chromium_headless_shell-")
+
+  const standardPaths = options.standardPaths ?? [
+    "/opt/homebrew/bin/chrome-headless-shell",
+    "/usr/local/bin/chrome-headless-shell",
+    path.join(options.homeDir, ".local", "bin", "chrome-headless-shell"),
+    path.join(options.homeDir, "bin", "chrome-headless-shell"),
+  ];
+  for (const binPath of standardPaths) {
+    if (isHeadlessShellBinary(binPath)) return binPath;
+  }
+
+  const appInstallDirs = options.appInstallDirs ?? [
+    path.join(options.homeDir, ".local", "share", "chrome-headless-shell"),
+    "/Applications/chrome-headless-shell",
+    path.join(options.homeDir, ".cache", "puppeteer", "chrome-headless-shell"),
+  ];
+  for (const dir of appInstallDirs) {
+    const found = findHeadlessShellInDir(dir);
+    if (found) return found;
+  }
+
+  return findHeadlessShellInDir(
+    path.join(options.homeDir, "Library", "Caches", "ms-playwright"),
+    "chromium_headless_shell-"
   );
 }
 
-export function resolveChromeBinaryPath(headless = true): string {
-  const override = process.env.MACOS_CONTROL_CDP_BROWSER_PATH;
+export interface ChromeResolutionOptions {
+  headless?: boolean;
+  trustedMode?: InputMode;
+  env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  defaultChromePath?: string;
+  standardPaths?: string[];
+  appInstallDirs?: string[];
+}
+
+export function resolveChromeBinaryPath(headlessOrOptions: boolean | ChromeResolutionOptions = true): string {
+  const options: ChromeResolutionOptions =
+    typeof headlessOrOptions === "boolean" ? { headless: headlessOrOptions } : headlessOrOptions;
+  const headless = options.headless ?? true;
+  const env = options.env ?? process.env;
+  const homeDir = options.homeDir ?? os.homedir();
+  const defaultChromePath = options.defaultChromePath ?? DEFAULT_CHROME_PATH;
+  const trustedMode = options.trustedMode ?? resolveTrustedInputMode(env.MACOS_CONTROL_INPUT_MODE);
+  const allowChromeFallback = ["1", "true"].includes(
+    (env.MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK ?? "").trim().toLowerCase()
+  );
+
+  const override = env.MACOS_CONTROL_CDP_BROWSER_PATH?.trim();
   if (override) {
-    if (!existsSync(override)) {
-      throw new NativeBridgeError("CDP_BROWSER_NOT_FOUND", `Browser binary not found at '${override}'.`);
+    if (!isExecutableFile(override)) {
+      throw new NativeBridgeError(
+        "CDP_BROWSER_NOT_FOUND",
+        `Configured MACOS_CONTROL_CDP_BROWSER_PATH binary not found or not executable at '${override}'. Install chrome-headless-shell or point MACOS_CONTROL_CDP_BROWSER_PATH to an executable browser binary.`
+      );
+    }
+    if (headless && !isHeadlessShellBinary(override) && trustedMode === "background_strict" && !allowChromeFallback) {
+      throw new NativeBridgeError(
+        "FOREGROUND_PERMISSION_REQUIRED",
+        `MACOS_CONTROL_CDP_BROWSER_PATH selects a non-headless-shell browser ('${override}'), which is blocked in 'background_strict' mode to prevent macOS LaunchServices focus-stealing. Point MACOS_CONTROL_CDP_BROWSER_PATH to an executable chrome-headless-shell binary, or explicitly allow unsafe fallback via trusted env MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1 (or MACOS_CONTROL_INPUT_MODE=foreground).`
+      );
     }
     return override;
   }
+
   if (headless) {
-    const headlessShell = findHeadlessShellBinary();
+    const headlessShell = findHeadlessShellBinary({
+      env,
+      homeDir,
+      standardPaths: options.standardPaths,
+      appInstallDirs: options.appInstallDirs,
+    });
     if (headlessShell) {
       return headlessShell;
     }
+
+    if (trustedMode === "background_strict" && !allowChromeFallback) {
+      throw new NativeBridgeError(
+        "CDP_BROWSER_NOT_FOUND",
+        "chrome-headless-shell was not found, and automatic fallback to Google Chrome.app is disabled in 'background_strict' mode to prevent macOS LaunchServices focus-stealing. Install chrome-headless-shell in PATH (e.g. /opt/homebrew/bin/chrome-headless-shell, /usr/local/bin/chrome-headless-shell, or ~/.local/bin/chrome-headless-shell, or via 'npx @puppeteer/browsers install chrome-headless-shell'), set MACOS_CONTROL_CDP_BROWSER_PATH=/path/to/chrome-headless-shell, or explicitly allow Google Chrome.app fallback via trusted env MACOS_CONTROL_CDP_ALLOW_CHROME_FALLBACK=1."
+      );
+    }
   }
-  if (!existsSync(DEFAULT_CHROME_PATH)) {
+
+  if (!isExecutableFile(defaultChromePath)) {
     throw new NativeBridgeError(
       "CDP_BROWSER_NOT_FOUND",
-      `Google Chrome not found at '${DEFAULT_CHROME_PATH}'. Set MACOS_CONTROL_CDP_BROWSER_PATH.`
+      `No compatible CDP browser found: chrome-headless-shell is missing and Google Chrome was not found at '${defaultChromePath}'. Install chrome-headless-shell (e.g. in PATH or via 'npx @puppeteer/browsers install chrome-headless-shell'), install Google Chrome, or set MACOS_CONTROL_CDP_BROWSER_PATH.`
     );
   }
-  return DEFAULT_CHROME_PATH;
+  return defaultChromePath;
 }
 
 class CdpTabConnection {
@@ -319,7 +425,7 @@ export class CdpManager {
     return next;
   }
 
-  constructor() {
+  constructor(private readonly managerOptions: { resolutionOptions?: ChromeResolutionOptions } = {}) {
     process.once("exit", () => {
       this.cleanupSync();
     });
@@ -344,15 +450,19 @@ export class CdpManager {
     this.sessions.clear();
   }
 
-  async startSession(options: { url?: string; headless?: boolean } = {}): Promise<{
+  async startSession(options: { url?: string; headless?: boolean; trustedMode?: InputMode } = {}): Promise<{
     sessionId: string;
     port: number;
     tabId: string;
     userDataDir: string;
   }> {
     const headless = options.headless ?? true;
-    const browserBin = resolveChromeBinaryPath(headless);
-    const isHeadlessShell = path.basename(browserBin) === "chrome-headless-shell";
+    const browserBin = resolveChromeBinaryPath({
+      ...this.managerOptions.resolutionOptions,
+      headless,
+      trustedMode: options.trustedMode ?? this.managerOptions.resolutionOptions?.trustedMode,
+    });
+    const isHeadlessShell = isHeadlessShellBinary(browserBin);
     const userDataDir = mkdtempSync(path.join(os.tmpdir(), "mcu-cdp-"));
     const initialUrl = options.url ? validateNavigationUrl(options.url) : "about:blank";
 

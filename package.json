@@ -1,6 +1,6 @@
 {
   "name": "macos-computer-use-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Reliable, background-first macOS Computer Use MCP server using TypeScript (AX + CDP) and a native Swift CLI bridge",
   "license": "MIT",
   "author": "Hoang Quan <tinhobe159@gmail.com>",
