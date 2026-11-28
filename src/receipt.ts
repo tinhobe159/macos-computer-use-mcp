@@ -23,6 +23,17 @@ export interface ReceiptTarget {
   bundleId?: string;
 }
 
+export interface ReceiptExpectedOutcomeEvidence {
+  type: string;
+  mode: "final_state" | "state_transition";
+  status: VerificationStatus;
+  preSatisfied?: boolean;
+  postSatisfied?: boolean;
+  attempts: number;
+  durationMs: number;
+  reason?: string;
+}
+
 export interface ReceiptEvidence {
   method?: string;
   valueMatched?: boolean;
@@ -30,6 +41,7 @@ export interface ReceiptEvidence {
   url?: string;
   title?: string;
   activeApp?: string;
+  expectedOutcome?: ReceiptExpectedOutcomeEvidence;
   errorCode?: string;
   note?: string;
 }
@@ -128,6 +140,12 @@ export function sanitizeEvidence(
   }
   if (sanitized.note !== undefined) {
     sanitized.note = redactSensitiveText(sanitized.note, extraSecrets);
+  }
+  if (sanitized.expectedOutcome?.reason !== undefined) {
+    sanitized.expectedOutcome = {
+      ...sanitized.expectedOutcome,
+      reason: redactSensitiveText(sanitized.expectedOutcome.reason, extraSecrets),
+    };
   }
   return sanitized;
 }

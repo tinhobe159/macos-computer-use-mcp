@@ -98,10 +98,22 @@ async function getAllowedWindows(): Promise<NativeWindowInfo[]> {
   return res.windows.filter((win) => checkAppAccess(win.appName, win.bundleId, allowlist).allowed);
 }
 
+function extractExpectedOutcomeSecrets(expectedOutcome?: {
+  condition?: { type?: string; text?: string; value?: string; pattern?: string };
+}): string[] {
+  const cond = expectedOutcome?.condition;
+  if (!cond) return [];
+  const out: string[] = [];
+  if (typeof cond.text === "string" && cond.text.length > 0) out.push(cond.text);
+  if (typeof cond.value === "string" && cond.value.length > 0) out.push(cond.value);
+  if (typeof cond.pattern === "string" && cond.pattern.length > 0) out.push(cond.pattern);
+  return out;
+}
+
 export function createMacosControlServer(options: { cdpManager?: CdpManager } = {}): McpServer {
   const server = new McpServer({
     name: "macos-computer-use-mcp",
-    version: "0.2.0",
+    version: "0.2.1",
   });
   const cdpManager = options.cdpManager ?? new CdpManager();
 
@@ -751,7 +763,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "cdp_navigate",
     {
       description:
-        "[Background-safe] Navigate a managed CDP tab to http/https/about URLs (file:// disabled by default unless MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1) without activating or bringing it to front. Returns a unified action receipt.",
+        "[Background-safe] Navigate a managed CDP tab to http/https/about URLs (file:// disabled by default unless MACOS_CONTROL_CDP_ALLOW_FILE_URLS=1) without activating or bringing it to front. Supports optional expectedOutcome verification and returns a unified action receipt.",
       inputSchema: CdpNavigateInputSchema,
     },
     async (args) => {
@@ -762,6 +774,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
         ...(args.tabId !== undefined ? { tabId: args.tabId } : {}),
         url: args.url,
       };
+      const extraSecrets = extractExpectedOutcomeSecrets(args.expectedOutcome);
       try {
         enforceInputPolicy({ requiresForeground: false, requestedMode: args.inputMode });
         executionPhase = "in_flight";
@@ -769,6 +782,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           sessionId: args.sessionId,
           tabId: args.tabId,
           url: args.url,
+          expectedOutcome: args.expectedOutcome,
         });
         const receipt = buildActionReceipt({
           backend: "cdp",
@@ -776,13 +790,15 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           target: { ...target, sessionId: result.sessionId, tabId: result.tabId },
           startedAtMs,
           executionStatus: "dispatched",
-          verificationStatus: result.verified ? "passed" : "inconclusive",
+          verificationStatus: result.verificationStatus ?? (result.verified ? "passed" : "inconclusive"),
           resultCode: result.resultCode,
           evidence: {
             method: "cdp_page_navigate",
             url: result.url,
             title: result.title,
+            ...(result.expectedOutcome ? { expectedOutcome: result.expectedOutcome } : {}),
           },
+          extraSecrets,
           legacyPayload: result,
         });
         return { content: [{ type: "text", text: JSON.stringify(receipt, null, 2) }] };
@@ -794,6 +810,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           startedAtMs,
           error: err,
           phase: executionPhase,
+          extraSecrets,
         });
         return {
           isError: true as const,
@@ -850,7 +867,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "cdp_action",
     {
       description:
-        "[Background-safe] Perform background CDP input (click, double_click, text_input, key_press, scroll, drag_and_drop) on a managed Chrome tab without moving the OS mouse or stealing focus. Returns a unified action receipt (executionStatus, verificationStatus, resultCode, evidence); never falls back to global HID.",
+        "[Background-safe] Perform background CDP input (click, double_click, text_input, key_press, scroll, drag_and_drop) on a managed Chrome tab without moving the OS mouse or stealing focus. Supports optional expectedOutcome verification and returns a unified action receipt; never falls back to global HID.",
       inputSchema: CdpActionInputSchema,
     },
     async (args) => {
@@ -863,7 +880,10 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
         ...(args.x !== undefined ? { x: args.x } : {}),
         ...(args.y !== undefined ? { y: args.y } : {}),
       };
-      const extraSecrets = args.text ? [args.text] : [];
+      const extraSecrets = [
+        ...(args.text ? [args.text] : []),
+        ...extractExpectedOutcomeSecrets(args.expectedOutcome),
+      ];
       try {
         enforceInputPolicy({ requiresForeground: false, requestedMode: args.inputMode });
         executionPhase = "in_flight";
@@ -881,6 +901,7 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           modifiers: args.modifiers,
           deltaX: args.deltaX,
           deltaY: args.deltaY,
+          expectedOutcome: args.expectedOutcome,
         });
         const receipt = buildActionReceipt({
           backend: "cdp",
@@ -888,13 +909,14 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
           target: { ...target, sessionId: result.sessionId, tabId: result.tabId },
           startedAtMs,
           executionStatus: "dispatched",
-          verificationStatus: result.verified ? "passed" : "inconclusive",
+          verificationStatus: result.verificationStatus ?? (result.verified ? "passed" : "inconclusive"),
           resultCode: result.resultCode,
           evidence: {
             method: "cdp_input_dispatch",
             url: result.details.url,
             title: result.details.title,
             changedFields: result.details.changedFields,
+            ...(result.expectedOutcome ? { expectedOutcome: result.expectedOutcome } : {}),
           },
           extraSecrets,
           sensitiveOverride: result.details.isPasswordField,

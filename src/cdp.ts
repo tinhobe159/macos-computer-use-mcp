@@ -13,6 +13,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { NativeBridgeError } from "./native-bridge.js";
+import type { ReceiptExpectedOutcomeEvidence, VerificationStatus } from "./receipt.js";
+import { type ExpectedOutcome, type ExpectedOutcomeCondition, ExpectedOutcomeSchema } from "./schemas.js";
 import { type ActionResultCode, type InputMode, resolveTrustedInputMode } from "./security.js";
 
 const DEFAULT_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -43,6 +45,8 @@ export interface CdpActionResult {
   action: string;
   resultCode: ActionResultCode;
   verified: boolean;
+  verificationStatus?: VerificationStatus;
+  expectedOutcome?: ReceiptExpectedOutcomeEvidence;
   details: {
     url: string;
     title: string;
@@ -100,6 +104,17 @@ const CDP_KEY_CODES: Record<string, { key: string; code: string; keyCode: number
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function validateExpectedOutcomeInput(raw: unknown): ExpectedOutcome {
+  const parsed = ExpectedOutcomeSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new NativeBridgeError(
+      "INVALID_ARGS",
+      `Invalid expectedOutcome: ${parsed.error.issues.map((i) => i.message).join("; ")}`
+    );
+  }
+  return parsed.data;
 }
 
 export function validateNavigationUrl(
@@ -741,11 +756,17 @@ export class CdpManager {
     });
   }
 
-  async navigate(options: { sessionId?: string; tabId?: string; url: string }) {
+  async navigate(options: { sessionId?: string; tabId?: string; url: string; expectedOutcome?: ExpectedOutcome }) {
+    const parsedOutcome = options.expectedOutcome
+      ? validateExpectedOutcomeInput(options.expectedOutcome)
+      : undefined;
     const session = this.getSession(options.sessionId);
     return this.withSessionLock(session, async () => {
       const { tabId, conn } = await this.getConnection(session, options.tabId);
       const safeUrl = validateNavigationUrl(options.url);
+      const preSatisfied = parsedOutcome
+        ? await this.evaluateExpectedCondition(conn, parsedOutcome.condition)
+        : undefined;
       const navRes = await conn.send<{ errorText?: string }>("Page.navigate", { url: safeUrl });
       if (navRes.errorText) {
         throw new NativeBridgeError("CDP_NAV_FAILED", `Navigation failed: ${navRes.errorText}`);
@@ -755,14 +776,13 @@ export class CdpManager {
       let currentUrl = "";
       let title = "";
       while (Date.now() < deadline) {
-        const evalRes = await conn.send<{ result?: { value?: { readyState: string; url: string; title: string } } }>(
-          "Runtime.evaluate",
-          {
+        const evalRes = await conn
+          .send<{ result?: { value?: { readyState: string; url: string; title: string } } }>("Runtime.evaluate", {
             expression: "({ readyState: document.readyState, url: location.href, title: document.title })",
             returnByValue: true,
-          }
-        );
-        const val = evalRes.result?.value;
+          })
+          .catch(() => null);
+        const val = evalRes?.result?.value;
         if (val) {
           readyState = val.readyState;
           currentUrl = val.url;
@@ -773,6 +793,24 @@ export class CdpManager {
         }
         await sleep(50);
       }
+
+      if (parsedOutcome) {
+        const outcomeResult = await this.verifyExpectedOutcome(conn, parsedOutcome, preSatisfied ?? false);
+        const verified = outcomeResult.status === "passed";
+        return {
+          ok: true as const,
+          sessionId: session.sessionId,
+          tabId,
+          url: currentUrl || safeUrl,
+          title,
+          readyState: readyState || "unknown",
+          verified,
+          verificationStatus: outcomeResult.status,
+          expectedOutcome: outcomeResult,
+          resultCode: (verified ? "VERIFIED_SUCCESS" : "ACTION_DISPATCHED_UNVERIFIED") as ActionResultCode,
+        };
+      }
+
       const verified = readyState === "complete";
       return {
         ok: true as const,
@@ -911,6 +949,178 @@ export class CdpManager {
     throw new NativeBridgeError("INVALID_ARGS", "Provide either (x, y) coordinates or selector.");
   }
 
+  private async evaluateExpectedCondition(
+    conn: CdpTabConnection,
+    condition: ExpectedOutcomeCondition,
+    timeoutMs = 2_000
+  ): Promise<boolean> {
+    const boundedTimeout = Math.max(50, Math.min(15_000, timeoutMs));
+    if (condition.type === "url_matches") {
+      const res = await conn.send<{
+        result?: { value?: string };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression: "location.href",
+          returnByValue: true,
+        },
+        boundedTimeout
+      );
+      if (res.exceptionDetails) {
+        throw new NativeBridgeError(
+          "CDP_ERROR",
+          res.exceptionDetails.exception?.description ?? res.exceptionDetails.text ?? "URL observation failed."
+        );
+      }
+      if (typeof res.result?.value !== "string") {
+        throw new NativeBridgeError("CDP_ERROR", "URL observation returned no string value.");
+      }
+      const href = res.result.value;
+      if (condition.matchMode === "exact") return href === condition.pattern;
+      return href.includes(condition.pattern);
+    }
+
+    const condJson = JSON.stringify(condition);
+    const evalRes = await conn.send<{
+      result?: { value?: boolean };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(
+      "Runtime.evaluate",
+      {
+        expression: `(() => {
+        const cond = ${condJson};
+        const isVisible = (el) => {
+          if (!el) return false;
+          const st = window.getComputedStyle(el);
+          if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0) return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        if (cond.type === 'element_visible') {
+          return isVisible(document.querySelector(cond.selector));
+        }
+        if (cond.type === 'element_hidden') {
+          return !isVisible(document.querySelector(cond.selector));
+        }
+        if (cond.type === 'text_equals') {
+          const el = document.querySelector(cond.selector);
+          if (!el) return false;
+          const actual = (el.textContent ?? '').trim();
+          return actual === cond.text.trim();
+        }
+        if (cond.type === 'value_equals') {
+          const el = document.querySelector(cond.selector);
+          if (!el || typeof el.value !== 'string') return false;
+          return el.value === cond.value;
+        }
+        if (cond.type === 'element_count') {
+          return document.querySelectorAll(cond.selector).length === cond.count;
+        }
+        return false;
+      })()`,
+        returnByValue: true,
+      },
+      boundedTimeout
+    );
+    if (evalRes.exceptionDetails) {
+      const desc = evalRes.exceptionDetails.exception?.description ?? evalRes.exceptionDetails.text ?? "Condition evaluation failed.";
+      if (/SyntaxError|not a valid selector/i.test(desc)) {
+        throw new NativeBridgeError("INVALID_ARGS", `Invalid CSS selector: ${desc}`);
+      }
+      throw new NativeBridgeError("CDP_ERROR", desc);
+    }
+    if (typeof evalRes.result?.value !== "boolean") {
+      throw new NativeBridgeError("CDP_ERROR", "Condition evaluation returned non-boolean result.");
+    }
+    return evalRes.result.value;
+  }
+
+  private async verifyExpectedOutcome(
+    conn: CdpTabConnection,
+    expectedOutcome: ExpectedOutcome,
+    preSatisfied: boolean
+  ): Promise<ReceiptExpectedOutcomeEvidence> {
+    const startedAt = Date.now();
+    const deadline = startedAt + expectedOutcome.timeoutMs;
+    let attempts = 0;
+    let postSatisfied = false;
+
+    while (true) {
+      attempts += 1;
+      try {
+        const remainingMs = Math.max(50, deadline - Date.now());
+        postSatisfied = await this.evaluateExpectedCondition(conn, expectedOutcome.condition, remainingMs);
+        if (expectedOutcome.mode === "state_transition") {
+          if (preSatisfied) {
+            return {
+              type: expectedOutcome.condition.type,
+              mode: expectedOutcome.mode,
+              status: "failed",
+              preSatisfied: true,
+              postSatisfied,
+              attempts,
+              durationMs: Date.now() - startedAt,
+              reason: "Condition was already satisfied before dispatch; state transition did not occur.",
+            };
+          }
+          if (postSatisfied) {
+            return {
+              type: expectedOutcome.condition.type,
+              mode: expectedOutcome.mode,
+              status: "passed",
+              preSatisfied: false,
+              postSatisfied: true,
+              attempts,
+              durationMs: Date.now() - startedAt,
+            };
+          }
+        } else if (postSatisfied) {
+          return {
+            type: expectedOutcome.condition.type,
+            mode: expectedOutcome.mode,
+            status: "passed",
+            preSatisfied,
+            postSatisfied: true,
+            attempts,
+            durationMs: Date.now() - startedAt,
+          };
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        const isTransientContextReset =
+          err instanceof NativeBridgeError &&
+          err.code === "CDP_ERROR" &&
+          /Execution context was destroyed|Cannot find context/i.test(msg);
+        if (!isTransientContextReset || Date.now() >= deadline) {
+          return {
+            type: expectedOutcome.condition.type,
+            mode: expectedOutcome.mode,
+            status: "inconclusive",
+            preSatisfied,
+            attempts,
+            durationMs: Date.now() - startedAt,
+            reason: msg,
+          };
+        }
+      }
+
+      if (Date.now() >= deadline) {
+        return {
+          type: expectedOutcome.condition.type,
+          mode: expectedOutcome.mode,
+          status: "failed",
+          preSatisfied,
+          postSatisfied: false,
+          attempts,
+          durationMs: Date.now() - startedAt,
+          reason: `Expected outcome '${expectedOutcome.condition.type}' was not satisfied within ${expectedOutcome.timeoutMs}ms.`,
+        };
+      }
+      await sleep(Math.min(expectedOutcome.pollIntervalMs, Math.max(1, deadline - Date.now())));
+    }
+  }
+
   async act(options: {
     sessionId?: string;
     tabId?: string;
@@ -925,11 +1135,18 @@ export class CdpManager {
     modifiers?: string[];
     deltaX?: number;
     deltaY?: number;
+    expectedOutcome?: ExpectedOutcome;
   }): Promise<CdpActionResult> {
+    const parsedOutcome = options.expectedOutcome
+      ? validateExpectedOutcomeInput(options.expectedOutcome)
+      : undefined;
     const session = this.getSession(options.sessionId);
     return this.withSessionLock(session, async () => {
       const { tabId, conn } = await this.getConnection(session, options.tabId);
       const pre = await this.readFingerprint(conn, options.selector);
+      const preSatisfied = parsedOutcome
+        ? await this.evaluateExpectedCondition(conn, parsedOutcome.condition)
+        : undefined;
 
     switch (options.action) {
       case "click": {
@@ -1098,6 +1315,27 @@ export class CdpManager {
       if (post.activeTag !== pre.activeTag && post.activeTag !== "body") changedFields.push("activeElement");
       if (post.activeValue !== pre.activeValue) changedFields.push("activeValue");
       if (post.selectorValue !== pre.selectorValue) changedFields.push("selectorValue");
+    }
+
+    if (parsedOutcome) {
+      const outcomeResult = await this.verifyExpectedOutcome(conn, parsedOutcome, preSatisfied ?? false);
+      const verified = outcomeResult.status === "passed";
+      return {
+        ok: true,
+        sessionId: session.sessionId,
+        tabId,
+        action: options.action,
+        resultCode: verified ? "VERIFIED_SUCCESS" : "ACTION_DISPATCHED_UNVERIFIED",
+        verified,
+        verificationStatus: outcomeResult.status,
+        expectedOutcome: outcomeResult,
+        details: {
+          url: post.url,
+          title: post.title,
+          changedFields,
+          ...(pre.isPasswordField || post.isPasswordField ? { isPasswordField: true } : {}),
+        },
+      };
     }
 
     const verified = changedFields.length > 0;
