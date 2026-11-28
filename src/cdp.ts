@@ -34,7 +34,7 @@ export interface CdpElementInfo {
   role: string;
   label: string;
   value?: string;
-  selector: string;
+  selector?: string;
   bounds: { x: number; y: number; width: number; height: number };
 }
 
@@ -833,22 +833,96 @@ export class CdpManager {
       result?: { value?: { url: string; title: string; elements: CdpElementInfo[] } };
     }>("Runtime.evaluate", {
       expression: `(() => {
+        const isUniqueSelector = (sel, target) => {
+          if (!sel) return false;
+          try {
+            const matches = document.querySelectorAll(sel);
+            return matches.length === 1 && matches[0] === target;
+          } catch {
+            return false;
+          }
+        };
+
+        const RELIABLE_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name', 'aria-label', 'placeholder', 'title'];
+        const ANCHOR_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name'];
+
+        const buildUniqueSelector = (el) => {
+          if (el.id) {
+            const idSel = '#' + CSS.escape(el.id);
+            if (isUniqueSelector(idSel, el)) return idSel;
+          }
+
+          const elTag = CSS.escape(el.tagName.toLowerCase());
+          for (const attr of RELIABLE_ATTRS) {
+            const val = el.getAttribute(attr);
+            if (val && val.length > 0 && val.length <= 120) {
+              const attrSel = elTag + '[' + attr + '=' + CSS.escape(val) + ']';
+              if (isUniqueSelector(attrSel, el)) return attrSel;
+              if (el.tagName === 'INPUT' && el.type) {
+                const typedSel = elTag + '[type=' + CSS.escape(el.type) + '][' + attr + '=' + CSS.escape(val) + ']';
+                if (isUniqueSelector(typedSel, el)) return typedSel;
+              }
+            }
+          }
+
+          const parts = [];
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur !== el) {
+              if (cur.id) {
+                const anchor = '#' + CSS.escape(cur.id);
+                if (isUniqueSelector(anchor, cur)) {
+                  const cand = anchor + ' > ' + parts.join(' > ');
+                  if (isUniqueSelector(cand, el)) return cand;
+                }
+              }
+              for (const attr of ANCHOR_ATTRS) {
+                const val = cur.getAttribute(attr);
+                if (val && val.length > 0 && val.length <= 120) {
+                  const anchor = CSS.escape(cur.tagName.toLowerCase()) + '[' + attr + '=' + CSS.escape(val) + ']';
+                  if (isUniqueSelector(anchor, cur)) {
+                    const cand = anchor + ' > ' + parts.join(' > ');
+                    if (isUniqueSelector(cand, el)) return cand;
+                  }
+                }
+              }
+            }
+
+            const curTag = CSS.escape(cur.tagName.toLowerCase());
+            let seg = curTag;
+            if (cur.parentElement) {
+              const sameTagSiblings = Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName);
+              if (sameTagSiblings.length > 1) {
+                seg = curTag + ':nth-of-type(' + (sameTagSiblings.indexOf(cur) + 1) + ')';
+              }
+            }
+            parts.unshift(seg);
+
+            const pathSel = parts.join(' > ');
+            if (isUniqueSelector(pathSel, el)) return pathSel;
+
+            if (cur === document.documentElement) break;
+            cur = cur.parentElement;
+          }
+
+          return null;
+        };
+
         const nodes = Array.from(document.querySelectorAll('a, button, input, textarea, select, [role="button"], [tabindex]'));
         const out = [];
         for (let i = 0; i < nodes.length && out.length < ${maxElements}; i++) {
           const el = nodes[i];
           const r = el.getBoundingClientRect();
           if (r.width <= 0 || r.height <= 0) continue;
-          const id = el.id ? '#' + CSS.escape(el.id) : '';
           const tag = el.tagName.toLowerCase();
-          const sel = id || (tag + ':nth-of-type(' + (Array.from(el.parentElement ? el.parentElement.children : []).filter(c => c.tagName === el.tagName).indexOf(el) + 1) + ')');
+          const sel = buildUniqueSelector(el);
           out.push({
             elementId: 'dom_' + (out.length + 1),
             tag,
             role: el.getAttribute('role') || tag,
             label: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '').trim().slice(0, 80),
             ...(typeof el.value === 'string' && el.value.length > 0 ? { value: el.value.slice(0, 120) } : {}),
-            selector: sel,
+            ...(sel ? { selector: sel } : {}),
             bounds: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
           });
         }
@@ -889,7 +963,13 @@ export class CdpManager {
     const evalRes = await conn.send<{ result?: { value?: DomFingerprint } }>("Runtime.evaluate", {
       expression: `(() => {
         const sel = ${selJson};
-        const target = sel ? document.querySelector(sel) : null;
+        let target = null;
+        if (sel) {
+          try {
+            const matches = document.querySelectorAll(sel);
+            if (matches.length === 1) target = matches[0];
+          } catch {}
+        }
         const active = document.activeElement;
         return {
           url: location.href,
@@ -929,20 +1009,46 @@ export class CdpManager {
     selector?: string
   ): Promise<{ x: number; y: number }> {
     if (x !== undefined && y !== undefined) {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) {
+        throw new NativeBridgeError("INVALID_ARGS", "Coordinates x and y must be finite numbers.");
+      }
       return { x, y };
     }
     if (selector) {
-      const res = await conn.send<{ result?: { value?: { x: number; y: number } | null } }>("Runtime.evaluate", {
+      const res = await conn.send<{
+        result?: {
+          value?:
+            | { status: "ok"; x: number; y: number }
+            | { status: "missing" }
+            | { status: "ambiguous"; count: number }
+            | { status: "invalid"; message: string };
+        };
+      }>("Runtime.evaluate", {
         expression: `(() => {
-          const el = document.querySelector(${JSON.stringify(selector)});
-          if (!el) return null;
-          const r = el.getBoundingClientRect();
-          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          try {
+            const matches = document.querySelectorAll(${JSON.stringify(selector)});
+            if (matches.length === 0) return { status: 'missing' };
+            if (matches.length > 1) return { status: 'ambiguous', count: matches.length };
+            const r = matches[0].getBoundingClientRect();
+            return { status: 'ok', x: r.left + r.width / 2, y: r.top + r.height / 2 };
+          } catch (err) {
+            return { status: 'invalid', message: err && err.message ? String(err.message) : 'Invalid CSS selector.' };
+          }
         })()`,
         returnByValue: true,
       });
-      if (res.result?.value) {
-        return res.result.value;
+      const val = res.result?.value;
+      if (val?.status === "ok") {
+        return { x: val.x, y: val.y };
+      }
+      if (val?.status === "ambiguous") {
+        throw new NativeBridgeError(
+          "AMBIGUOUS_TARGET",
+          `Selector '${selector}' matched ${val.count} elements; a unique selector is required.`
+        );
+      }
+      if (val?.status === "invalid") {
+        throw new NativeBridgeError("INVALID_ARGS", `Invalid CSS selector '${selector}': ${val.message}`);
       }
       throw new NativeBridgeError("STALE_TARGET", `Selector '${selector}' was not found in DOM.`);
     }
@@ -1140,9 +1246,35 @@ export class CdpManager {
     const parsedOutcome = options.expectedOutcome
       ? validateExpectedOutcomeInput(options.expectedOutcome)
       : undefined;
+    if (options.action === "text_input" && options.text === undefined) {
+      throw new NativeBridgeError("INVALID_ARGS", "text_input requires text.");
+    }
+    if (options.action === "key_press" && !options.key) {
+      throw new NativeBridgeError("INVALID_ARGS", "key_press requires key.");
+    }
+    if (options.action === "drag_and_drop") {
+      if (
+        options.endX === undefined ||
+        options.endY === undefined ||
+        !Number.isFinite(options.endX) ||
+        !Number.isFinite(options.endY)
+      ) {
+        throw new NativeBridgeError("INVALID_ARGS", "drag_and_drop requires finite endX and endY.");
+      }
+    }
     const session = this.getSession(options.sessionId);
     return this.withSessionLock(session, async () => {
       const { tabId, conn } = await this.getConnection(session, options.tabId);
+      if (
+        options.selector &&
+        (options.action === "click" ||
+          options.action === "double_click" ||
+          options.action === "text_input" ||
+          options.action === "scroll" ||
+          options.action === "drag_and_drop")
+      ) {
+        await this.resolvePoint(conn, options.x, options.y, options.selector);
+      }
       const pre = await this.readFingerprint(conn, options.selector);
       const preSatisfied = parsedOutcome
         ? await this.evaluateExpectedCondition(conn, parsedOutcome.condition)

@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-11-28
+
+### Fixed
+- **CDP selector uniqueness & pre-dispatch validation (`src/cdp.ts`, `src/receipt.ts`):**
+  - `cdp_observe` now generates document-unique CSS selectors (escaped unique IDs, reliable attributes, or scoped ancestor paths verified against `document.querySelectorAll`) and handles duplicate IDs via `[id="..."]` + scoped paths.
+  - `cdp_observe` omits `selector` (making it optional) when no document-unique selector exists (e.g., Shadow DOM or un-identifiable elements) instead of emitting a non-unique relative `nth-of-type` selector.
+  - `cdp_action` validates selectors before dispatch via `document.querySelectorAll`: rejects multi-match selectors with `AMBIGUOUS_TARGET` (`blocked`/`not_run`), missing selectors with `STALE_TARGET` (`blocked`/`not_run`), and invalid CSS syntax with `INVALID_ARGS`.
+- **MCP JSON Schema serialization (`src/schemas.ts`, `src/server.ts`):**
+  - Preserved `ZodObject` raw shapes for `registerTool` `inputSchema` and moved cross-field `.superRefine()` checks to runtime validation, ensuring MCP `tools/list` exposes complete non-empty `properties` for all 12 tools (including `cdp_action`, `cdp_session`, and nested `expectedOutcome.condition`).
+
+### Added
+- **Tests & documentation:** Added regression tests in `test/cdp.test.ts` (HomeCare Login duplicate-ID/scoped-selector fixture, `AMBIGUOUS_TARGET`, `STALE_TARGET`, `INVALID_ARGS`) and `test/schemas.test.ts` (MCP `tools/list` schema discovery & runtime cross-field validation); updated `README.md`, `.agents/skills/macos-computer-use/SKILL.md`, and `docs/RELEASE_NOTES_v0.2.2.md`.
+
 ## [0.2.1] - 2026-11-28
 
 ### Added

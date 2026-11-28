@@ -563,4 +563,144 @@ describe("CDP full lifecycle & real MCP client E2E", () => {
       await srv.close();
     }
   });
+
+  it("generates unique scoped selectors for HomeCare Login fixture, handles duplicate IDs & CSS escaping, and rejects ambiguous/missing/invalid targets before dispatch", async () => {
+    const html = `<!doctype html>
+    <html><head><title>HomeCare Login</title></head>
+    <body>
+      <header class="top-nav">
+        <div class="nav-actions">
+          <button type="button" onclick="window.__demoClicks=(window.__demoClicks||0)+1;document.title='demo='+window.__demoClicks">Demo</button>
+        </div>
+      </header>
+      <main class="login-shell">
+        <section class="login-card">
+          <form name="homecare-login" onsubmit="event.preventDefault();window.__loginClicks=(window.__loginClicks||0)+1;document.title='login='+window.__loginClicks">
+            <input id="user:email.1" name="email" type="text" placeholder="Email" />
+            <button type="submit">Sign in</button>
+          </form>
+        </section>
+        <section class="dup-ids">
+          <div id="dup-wrap"><button id="dup-btn" type="button" onclick="window.__dupClicks=(window.__dupClicks||0)+1;document.title='dup='+window.__dupClicks">Dup1</button></div>
+          <div id="dup-wrap"><button id="dup-btn" type="button" onclick="window.__dupClicks=(window.__dupClicks||0)+1;document.title='dup='+window.__dupClicks">Dup2</button></div>
+        </section>
+      </main>
+    </body></html>`;
+
+    const srv = await new Promise<{ url: string; close: () => Promise<void> }>((resolve) => {
+      const s = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(html);
+      });
+      s.listen(0, "127.0.0.1", () => {
+        const addr = s.address() as { port: number };
+        resolve({ url: `http://127.0.0.1:${addr.port}/`, close: () => new Promise((r) => s.close(() => r())) });
+      });
+    });
+
+    const server = createMacosControlServer();
+    const client = new Client({ name: "cdp-selector-regression", version: "1.0.0" });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    let sessionId: string | undefined;
+    try {
+      const startRes = await client.callTool({ name: "cdp_session", arguments: { action: "start", headless: true } });
+      const startData = JSON.parse((startRes.content as Array<{ text: string }>)[0].text);
+      sessionId = startData.sessionId;
+
+      await client.callTool({ name: "cdp_navigate", arguments: { sessionId, url: srv.url } });
+      const obsRes = await client.callTool({ name: "cdp_observe", arguments: { sessionId } });
+      const obsData = JSON.parse((obsRes.content as Array<{ text: string }>)[0].text) as {
+        elements: Array<{ label: string; selector?: string }>;
+      };
+
+      const demoBtn = obsData.elements.find((e) => e.label === "Demo");
+      const signInBtn = obsData.elements.find((e) => e.label === "Sign in");
+      const emailInput = obsData.elements.find((e) => e.label === "Email");
+      const dup1 = obsData.elements.find((e) => e.label === "Dup1");
+      const dup2 = obsData.elements.find((e) => e.label === "Dup2");
+
+      assert.ok(demoBtn?.selector, "Demo button should have a unique selector");
+      assert.ok(signInBtn?.selector, "Sign in button should have a unique selector");
+      assert.notEqual(demoBtn.selector, signInBtn.selector, "Buttons in different containers must not share a selector");
+      assert.notEqual(signInBtn.selector, "button:nth-of-type(1)", "Must not fall back to non-unique relative nth-of-type");
+
+      assert.ok(emailInput?.selector, "Email input should have an escaped unique selector");
+      assert.ok(emailInput.selector.includes("\\:"), "ID with ':' must be CSS-escaped");
+
+      assert.ok(dup1?.selector && dup2?.selector, "Duplicate-ID buttons should receive scoped unique selectors");
+      assert.notEqual(dup1.selector, "#dup-btn", "Must not return ambiguous #dup-btn");
+      assert.notEqual(dup1.selector, dup2.selector, "Duplicate-ID buttons must have distinct selectors");
+
+      // 1. Ambiguous selector rejected before dispatch (no clicks fired, no false verified success)
+      const ambigRes = await client.callTool({
+        name: "cdp_action",
+        arguments: {
+          sessionId,
+          action: "click",
+          selector: "button",
+          expectedOutcome: { mode: "final_state", condition: { type: "element_visible", selector: "form" } },
+        },
+      });
+      assert.equal(ambigRes.isError, true);
+      const ambigData = JSON.parse((ambigRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(ambigData.executionStatus, "blocked");
+      assert.equal(ambigData.verificationStatus, "not_run");
+      assert.equal(ambigData.resultCode, "AMBIGUOUS_TARGET");
+      assert.equal(ambigData.verified, false);
+
+      // 2. Duplicate ID selector rejected as ambiguous
+      const dupAmbigRes = await client.callTool({
+        name: "cdp_action",
+        arguments: { sessionId, action: "click", selector: "#dup-btn" },
+      });
+      assert.equal(dupAmbigRes.isError, true);
+      const dupAmbigData = JSON.parse((dupAmbigRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(dupAmbigData.resultCode, "AMBIGUOUS_TARGET");
+
+      // 3. Missing target rejected
+      const missRes = await client.callTool({
+        name: "cdp_action",
+        arguments: { sessionId, action: "click", selector: "#does-not-exist" },
+      });
+      assert.equal(missRes.isError, true);
+      const missData = JSON.parse((missRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(missData.executionStatus, "blocked");
+      assert.equal(missData.resultCode, "STALE_TARGET");
+
+      // 4. Invalid CSS selector rejected
+      const invRes = await client.callTool({
+        name: "cdp_action",
+        arguments: { sessionId, action: "click", selector: "[invalid=" },
+      });
+      assert.equal(invRes.isError, true);
+      const invData = JSON.parse((invRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(invData.executionStatus, "blocked");
+      assert.equal(invData.resultCode, "INVALID_ARGS");
+
+      // 5. Unique escaped selector & unique Sign in selector hit the exact intended targets
+      const typeRes = await client.callTool({
+        name: "cdp_action",
+        arguments: { sessionId, action: "text_input", selector: emailInput.selector, text: "nurse@homecare.local" },
+      });
+      const typeData = JSON.parse((typeRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(typeData.resultCode, "VERIFIED_SUCCESS");
+
+      const signInRes = await client.callTool({
+        name: "cdp_action",
+        arguments: { sessionId, action: "click", selector: signInBtn.selector },
+      });
+      const signInData = JSON.parse((signInRes.content as Array<{ text: string }>)[0].text);
+      assert.equal(signInData.resultCode, "VERIFIED_SUCCESS");
+      assert.equal(signInData.details.title, "login=1", "Only Sign in should be clicked, not Demo");
+    } finally {
+      if (sessionId) {
+        await client.callTool({ name: "cdp_session", arguments: { action: "close", sessionId } }).catch(() => {});
+      }
+      await ct.close().catch(() => {});
+      await st.close().catch(() => {});
+      await srv.close();
+    }
+  });
 });
