@@ -13,8 +13,8 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { NativeBridgeError } from "./native-bridge.js";
-import type { ReceiptExpectedOutcomeEvidence, VerificationStatus } from "./receipt.js";
-import { type ExpectedOutcome, type ExpectedOutcomeCondition, ExpectedOutcomeSchema } from "./schemas.js";
+import { type ReceiptExpectedOutcomeEvidence, type VerificationStatus, isSensitiveTarget, redactSensitiveText } from "./receipt.js";
+import { type CdpObserveScope, type ExpectedOutcome, type ExpectedOutcomeCondition, ExpectedOutcomeSchema } from "./schemas.js";
 import { type ActionResultCode, type InputMode, resolveTrustedInputMode } from "./security.js";
 
 const DEFAULT_CHROME_PATH = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
@@ -28,6 +28,14 @@ export interface CdpTabInfo {
   active: boolean;
 }
 
+export interface CdpElementContext {
+  surface?: "overlay" | "dialog" | "page";
+  dialog?: string;
+  form?: string;
+  region?: string;
+  row?: string;
+}
+
 export interface CdpElementInfo {
   elementId: string;
   tag: string;
@@ -36,6 +44,59 @@ export interface CdpElementInfo {
   value?: string;
   selector?: string;
   bounds: { x: number; y: number; width: number; height: number };
+  inViewport?: boolean;
+  focused?: boolean;
+  disabled?: boolean;
+  readOnly?: boolean;
+  required?: boolean;
+  invalid?: boolean;
+  checked?: boolean | "mixed";
+  selected?: boolean;
+  expanded?: boolean;
+  description?: string;
+  validationMessage?: string;
+  context?: CdpElementContext;
+}
+
+export interface CdpActiveSurface {
+  kind: "dialog" | "alertdialog" | "overlay" | "popover" | "menu" | "listbox" | "page" | "uncertain";
+  confidence: "high" | "medium" | "low";
+  label?: string;
+  selector?: string;
+  modal?: boolean;
+  triggerSelector?: string;
+  uncertainReason?: string;
+  candidatesCount?: number;
+}
+
+export interface CdpFeedbackItem {
+  kind: "alert" | "live_region" | "validation_error" | "loading" | "empty_state" | "error_state";
+  text: string;
+  role?: string;
+  selector?: string;
+  inViewport: boolean;
+}
+
+export interface CdpObserveCoverage {
+  scope: CdpObserveScope;
+  matchedElements: number;
+  returnedElements: number;
+  omittedElements: number;
+  truncated: boolean;
+  scanCapReached?: boolean;
+}
+
+export interface CdpObserveResult {
+  ok: true;
+  sessionId: string;
+  tabId: string;
+  url: string;
+  title: string;
+  activeSurface: CdpActiveSurface;
+  feedback: CdpFeedbackItem[];
+  totalElements: number;
+  coverage: CdpObserveCoverage;
+  elements: CdpElementInfo[];
 }
 
 export interface CdpActionResult {
@@ -825,14 +886,62 @@ export class CdpManager {
     });
   }
 
-  async observe(options: { sessionId?: string; tabId?: string; maxElements?: number } = {}) {
+  async observe(
+    options: {
+      sessionId?: string;
+      tabId?: string;
+      maxElements?: number;
+      scope?: CdpObserveScope;
+      selector?: string;
+      maxPayloadBytes?: number;
+    } = {}
+  ): Promise<CdpObserveResult> {
+    const scope: CdpObserveScope = options.scope ?? "auto";
+    if (scope === "selector" && !options.selector) {
+      throw new NativeBridgeError("INVALID_ARGS", "selector is required when scope is 'selector'.");
+    }
+    if (options.selector && scope !== "selector") {
+      throw new NativeBridgeError("INVALID_ARGS", "scope must be 'selector' when selector is provided.");
+    }
+    const maxElements = Math.max(1, Math.min(300, Math.floor(options.maxElements ?? 100)));
+    const maxPayloadBytes = Math.max(4096, Math.min(262144, Math.floor(options.maxPayloadBytes ?? 65536)));
     const session = this.getSession(options.sessionId);
     const { tabId, conn } = await this.getConnection(session, options.tabId);
-    const maxElements = options.maxElements ?? 100;
+
+    const scopeJson = JSON.stringify(scope);
+    const scopeSelectorJson = JSON.stringify(options.selector ?? null);
+
+    type RawObservePayload = {
+      scopeError?:
+        | { status: "missing" }
+        | { status: "ambiguous"; count: number }
+        | { status: "invalid"; message: string };
+      url: string;
+      title: string;
+      activeSurface: CdpActiveSurface;
+      feedback: CdpFeedbackItem[];
+      matchedElements: number;
+      scanCapReached: boolean;
+      elements: CdpElementInfo[];
+    };
+
     const evalRes = await conn.send<{
-      result?: { value?: { url: string; title: string; elements: CdpElementInfo[] } };
+      result?: { value?: RawObservePayload };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>("Runtime.evaluate", {
       expression: `(() => {
+        const SCOPE = ${scopeJson};
+        const SCOPE_SELECTOR = ${scopeSelectorJson};
+        const MAX_ELEMENTS = ${maxElements};
+        const MAX_SCAN_NODES = 1500;
+        const MAX_FEEDBACK = 20;
+
+        const cleanText = (s, maxLen = 100) => {
+          if (!s) return '';
+          const collapsed = String(s).replace(/\\s+/g, ' ').trim();
+          return collapsed.length > maxLen ? collapsed.slice(0, maxLen) : collapsed;
+        };
+
         const isUniqueSelector = (sel, target) => {
           if (!sel) return false;
           try {
@@ -845,9 +954,11 @@ export class CdpManager {
 
         const RELIABLE_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name', 'aria-label', 'placeholder', 'title'];
         const ANCHOR_ATTRS = ['data-testid', 'data-test', 'data-qa', 'data-cy', 'name'];
+        const SENSITIVE_ATTR_VAL_RE = /((?:password|passwd|pwd|secret|token|api[_-]?key|passphrase|credential)\s*[=:]|Bearer\s+)/i;
 
         const buildUniqueSelector = (el) => {
-          if (el.id) {
+          if (!el || el.nodeType !== 1) return null;
+          if (el.id && !SENSITIVE_ATTR_VAL_RE.test(el.id)) {
             const idSel = '#' + CSS.escape(el.id);
             if (isUniqueSelector(idSel, el)) return idSel;
           }
@@ -855,7 +966,7 @@ export class CdpManager {
           const elTag = CSS.escape(el.tagName.toLowerCase());
           for (const attr of RELIABLE_ATTRS) {
             const val = el.getAttribute(attr);
-            if (val && val.length > 0 && val.length <= 120) {
+            if (val && val.length > 0 && val.length <= 120 && !SENSITIVE_ATTR_VAL_RE.test(val)) {
               const attrSel = elTag + '[' + attr + '=' + CSS.escape(val) + ']';
               if (isUniqueSelector(attrSel, el)) return attrSel;
               if (el.tagName === 'INPUT' && el.type) {
@@ -878,7 +989,7 @@ export class CdpManager {
               }
               for (const attr of ANCHOR_ATTRS) {
                 const val = cur.getAttribute(attr);
-                if (val && val.length > 0 && val.length <= 120) {
+                if (val && val.length > 0 && val.length <= 120 && !SENSITIVE_ATTR_VAL_RE.test(val)) {
                   const anchor = CSS.escape(cur.tagName.toLowerCase()) + '[' + attr + '=' + CSS.escape(val) + ']';
                   if (isUniqueSelector(anchor, cur)) {
                     const cand = anchor + ' > ' + parts.join(' > ');
@@ -908,38 +1019,710 @@ export class CdpManager {
           return null;
         };
 
-        const nodes = Array.from(document.querySelectorAll('a, button, input, textarea, select, [role="button"], [tabindex]'));
-        const out = [];
-        for (let i = 0; i < nodes.length && out.length < ${maxElements}; i++) {
-          const el = nodes[i];
-          const r = el.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) continue;
-          const tag = el.tagName.toLowerCase();
-          const sel = buildUniqueSelector(el);
-          out.push({
-            elementId: 'dom_' + (out.length + 1),
-            tag,
-            role: el.getAttribute('role') || tag,
-            label: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.name || '').trim().slice(0, 80),
-            ...(typeof el.value === 'string' && el.value.length > 0 ? { value: el.value.slice(0, 120) } : {}),
-            ...(sel ? { selector: sel } : {}),
-            bounds: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) }
-          });
+        // 1. Validate explicit scope selector before scanning
+        let scopeRoot = document;
+        if (SCOPE === 'selector') {
+          try {
+            const matches = document.querySelectorAll(SCOPE_SELECTOR);
+            if (matches.length === 0) {
+              return { scopeError: { status: 'missing' } };
+            }
+            if (matches.length > 1) {
+              return { scopeError: { status: 'ambiguous', count: matches.length } };
+            }
+            scopeRoot = matches[0];
+          } catch (err) {
+            return {
+              scopeError: {
+                status: 'invalid',
+                message: err && err.message ? String(err.message) : 'Invalid CSS selector.',
+              },
+            };
+          }
         }
-        return { url: location.href, title: document.title, elements: out };
+
+        const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+        const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+        const rectInViewport = (r) => r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
+
+        const isElementVisible = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'hidden') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          let cur = el;
+          while (cur && cur.nodeType === 1) {
+            if (cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return false;
+            if (cur.getAttribute('aria-hidden') === 'true') return false;
+            if (cur.tagName === 'DIALOG' && !cur.hasAttribute('open')) return false;
+            const st = window.getComputedStyle(cur);
+            if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0) return false;
+            if (cur === document.documentElement) break;
+            cur = cur.parentElement;
+          }
+          return true;
+        };
+
+        const resolveIdRefsText = (attrVal, maxLen = 160) => {
+          if (!attrVal) return '';
+          const ids = String(attrVal).trim().split(/\\s+/).filter(Boolean);
+          const parts = [];
+          for (const id of ids) {
+            const ref = document.getElementById(id);
+            if (ref) {
+              const t = cleanText(ref.textContent, maxLen);
+              if (t) parts.push(t);
+            }
+          }
+          return cleanText(parts.join(' '), maxLen);
+        };
+
+        const getAccessibleName = (el) => {
+          if (!el) return '';
+          const labelledBy = resolveIdRefsText(el.getAttribute('aria-labelledby'), 100);
+          if (labelledBy) return labelledBy;
+          const ariaLabel = cleanText(el.getAttribute('aria-label'), 100);
+          if (ariaLabel) return ariaLabel;
+
+          const tag = el.tagName;
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+            if (el.labels && el.labels.length > 0) {
+              const lblText = cleanText(Array.from(el.labels).map(l => l.textContent).join(' '), 100);
+              if (lblText) return lblText;
+            }
+            const wrapLabel = el.closest('label');
+            if (wrapLabel) {
+              const cloneText = cleanText(wrapLabel.textContent, 100);
+              if (cloneText) return cloneText;
+            }
+          }
+
+          const role = (el.getAttribute('role') || '').trim().split(/\\s+/)[0] || '';
+          if (
+            tag === 'BUTTON' ||
+            tag === 'A' ||
+            tag === 'SUMMARY' ||
+            tag === 'OPTION' ||
+            ['button', 'link', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option', 'tab'].includes(role)
+          ) {
+            const txt = cleanText(el.innerText || el.textContent, 100);
+            if (txt) return txt;
+          }
+
+          const placeholder = cleanText(el.getAttribute('placeholder'), 100);
+          if (placeholder) return placeholder;
+          const titleAttr = cleanText(el.getAttribute('title'), 100);
+          if (titleAttr) return titleAttr;
+          const altAttr = cleanText(el.getAttribute('alt'), 100);
+          if (altAttr) return altAttr;
+          const nameAttr = cleanText(el.getAttribute('name'), 100);
+          if (nameAttr) return nameAttr;
+          return cleanText(el.innerText || el.textContent, 100);
+        };
+
+        const getSemanticRole = (el) => {
+          const explicit = (el.getAttribute('role') || '').trim().split(/\\s+/)[0];
+          if (explicit) return explicit;
+          const tag = el.tagName.toLowerCase();
+          if (tag === 'a' && el.hasAttribute('href')) return 'link';
+          if (tag === 'button' || tag === 'summary') return 'button';
+          if (tag === 'textarea') return 'textbox';
+          if (tag === 'select') return 'combobox';
+          if (tag === 'option') return 'option';
+          if (tag === 'input') {
+            const type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (type === 'checkbox') return 'checkbox';
+            if (type === 'radio') return 'radio';
+            if (type === 'range') return 'slider';
+            if (type === 'number') return 'spinbutton';
+            if (type === 'search') return 'searchbox';
+            if (type === 'button' || type === 'submit' || type === 'reset' || type === 'image') return 'button';
+            return 'textbox';
+          }
+          return tag;
+        };
+
+        const getSurfaceLabel = (el) => {
+          if (!el) return '';
+          const byId = resolveIdRefsText(el.getAttribute('aria-labelledby'), 80);
+          if (byId) return byId;
+          const ariaLabel = cleanText(el.getAttribute('aria-label'), 80);
+          if (ariaLabel) return ariaLabel;
+          const heading = el.querySelector('h1, h2, h3, h4, [role="heading"], legend');
+          if (heading) {
+            const hText = cleanText(heading.textContent, 80);
+            if (hText) return hText;
+          }
+          return cleanText(el.getAttribute('title') || el.getAttribute('name'), 80);
+        };
+
+        const activeEl = document.activeElement && document.activeElement !== document.body && document.activeElement !== document.documentElement
+          ? document.activeElement
+          : null;
+
+        // 2. Active surface detection (generic DOM + WAI-ARIA, no framework-specific selectors)
+        const overlayTriggerMap = new Map();
+        const expandedTriggers = Array.from(document.querySelectorAll('[aria-expanded="true"]')).filter(isElementVisible);
+        const overlaySet = new Set();
+
+        for (const trig of expandedTriggers) {
+          const refs = ((trig.getAttribute('aria-controls') || '') + ' ' + (trig.getAttribute('aria-owns') || '')).trim().split(/\\s+/).filter(Boolean);
+          for (const id of refs) {
+            const target = document.getElementById(id);
+            if (target && isElementVisible(target) && rectInViewport(target.getBoundingClientRect())) {
+              overlaySet.add(target);
+              overlayTriggerMap.set(target, trig);
+            }
+          }
+        }
+
+        for (const el of document.querySelectorAll('[role="listbox"], [role="menu"]')) {
+          if (isElementVisible(el) && rectInViewport(el.getBoundingClientRect())) {
+            overlaySet.add(el);
+          }
+        }
+        try {
+          for (const el of document.querySelectorAll('[popover]:popover-open')) {
+            if (isElementVisible(el) && rectInViewport(el.getBoundingClientRect())) {
+              overlaySet.add(el);
+            }
+          }
+        } catch {}
+
+        const dialogCandidates = Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]'))
+          .filter(el => isElementVisible(el) && rectInViewport(el.getBoundingClientRect()));
+
+        const getZIndex = (el) => {
+          const z = parseInt(window.getComputedStyle(el).zIndex, 10);
+          return Number.isFinite(z) ? z : 0;
+        };
+
+        const isModalSurface = (el) => {
+          if (el.getAttribute('aria-modal') === 'true') return true;
+          try {
+            if (el.tagName === 'DIALOG' && el.matches(':modal')) return true;
+          } catch {}
+          return false;
+        };
+
+        const sortSurfaces = (list) => {
+          return [...list].sort((a, b) => {
+            const aFocus = activeEl && a.contains(activeEl) ? 1 : 0;
+            const bFocus = activeEl && b.contains(activeEl) ? 1 : 0;
+            if (aFocus !== bFocus) return bFocus - aFocus;
+
+            // Prefer nested child surface over its outer parent
+            if (a.contains(b) && a !== b) return 1;
+            if (b.contains(a) && a !== b) return -1;
+
+            const aModal = isModalSurface(a) ? 1 : 0;
+            const bModal = isModalSurface(b) ? 1 : 0;
+            if (aModal !== bModal) return bModal - aModal;
+
+            const aTrig = overlayTriggerMap.has(a) ? 1 : 0;
+            const bTrig = overlayTriggerMap.has(b) ? 1 : 0;
+            if (aTrig !== bTrig) return bTrig - aTrig;
+
+            const az = getZIndex(a);
+            const bz = getZIndex(b);
+            if (az !== bz) return bz - az;
+
+            // Later in DOM order as tie-breaker only
+            const pos = a.compareDocumentPosition(b);
+            if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return 1;
+            if (pos & Node.DOCUMENT_POSITION_PRECEDING) return -1;
+            return 0;
+          });
+        };
+
+        const sortedOverlays = sortSurfaces(Array.from(overlaySet));
+        const sortedDialogs = sortSurfaces(dialogCandidates);
+        const activeOverlay = sortedOverlays[0] || null;
+        const activeDialog = sortedDialogs[0] || null;
+
+        let activeSurface = { kind: 'page', confidence: 'high' };
+        if (activeOverlay) {
+          const role = (activeOverlay.getAttribute('role') || '').trim();
+          const kind = role === 'listbox' ? 'listbox' : role === 'menu' ? 'menu' : activeOverlay.hasAttribute('popover') ? 'popover' : 'overlay';
+          const trig = overlayTriggerMap.get(activeOverlay);
+          const trigSel = trig ? buildUniqueSelector(trig) : null;
+          const ovSel = buildUniqueSelector(activeOverlay);
+          const ovLabel = getSurfaceLabel(activeOverlay) || (trig ? getAccessibleName(trig) : '');
+          const ambiguousOverlays = sortedOverlays.length > 1 && (!activeEl || !activeOverlay.contains(activeEl)) && !overlayTriggerMap.has(activeOverlay);
+          activeSurface = {
+            kind: ambiguousOverlays ? 'uncertain' : kind,
+            confidence: ambiguousOverlays ? 'medium' : 'high',
+            ...(ovLabel ? { label: ovLabel } : {}),
+            ...(ovSel ? { selector: ovSel } : {}),
+            ...(trigSel ? { triggerSelector: trigSel } : {}),
+            ...(ambiguousOverlays ? { uncertainReason: 'Multiple visible overlays without focus or aria-controls linkage.', candidatesCount: sortedOverlays.length } : {}),
+          };
+        } else if (activeDialog) {
+          const role = (activeDialog.getAttribute('role') || '').trim();
+          const modal = isModalSurface(activeDialog);
+          const dlgSel = buildUniqueSelector(activeDialog);
+          const dlgLabel = getSurfaceLabel(activeDialog);
+          const ambiguousDialogs =
+            sortedDialogs.length > 1 &&
+            !modal &&
+            (!activeEl || !activeDialog.contains(activeEl)) &&
+            !sortedDialogs.some(d => d !== activeDialog && d.contains(activeDialog));
+          activeSurface = {
+            kind: ambiguousDialogs ? 'uncertain' : role === 'alertdialog' ? 'alertdialog' : 'dialog',
+            confidence: ambiguousDialogs ? 'low' : 'high',
+            modal,
+            ...(dlgLabel ? { label: dlgLabel } : {}),
+            ...(dlgSel ? { selector: dlgSel } : {}),
+            ...(ambiguousDialogs ? { uncertainReason: 'Multiple visible non-modal dialog/panel surfaces without focus.', candidatesCount: sortedDialogs.length } : {}),
+          };
+        } else if (SCOPE === 'active_surface') {
+          activeSurface = {
+            kind: 'uncertain',
+            confidence: 'low',
+            uncertainReason: 'No active dialog, drawer, popover, or expanded overlay detected.',
+          };
+        }
+
+        // 3. Visible UI feedback collection (bounded, never dumps body.innerText)
+        const feedback = [];
+        const feedbackSeen = new Set();
+        const addFeedback = (kind, el, text) => {
+          if (feedback.length >= MAX_FEEDBACK) return;
+          const clean = cleanText(text, 200);
+          if (!clean) return;
+          const key = kind + '|' + clean;
+          if (feedbackSeen.has(key)) return;
+          feedbackSeen.add(key);
+          const sel = el ? buildUniqueSelector(el) : null;
+          const r = el ? el.getBoundingClientRect() : null;
+          const role = el ? (el.getAttribute('role') || el.tagName.toLowerCase()) : undefined;
+          feedback.push({
+            kind,
+            text: clean,
+            ...(role ? { role } : {}),
+            ...(sel ? { selector: sel } : {}),
+            inViewport: r ? rectInViewport(r) : false,
+          });
+        };
+
+        for (const el of document.querySelectorAll('[role="alert"], [role="status"], [aria-live="polite"], [aria-live="assertive"], output')) {
+          if (feedback.length >= MAX_FEEDBACK) break;
+          if (!isElementVisible(el)) continue;
+          const role = (el.getAttribute('role') || '').trim();
+          const kind = role === 'alert' ? 'alert' : 'live_region';
+          addFeedback(kind, el, el.textContent);
+        }
+
+        for (const el of document.querySelectorAll('[aria-busy="true"], [role="progressbar"], progress')) {
+          if (feedback.length >= MAX_FEEDBACK) break;
+          if (!isElementVisible(el)) continue;
+          const txt = getAccessibleName(el) || el.getAttribute('aria-valuetext') || cleanText(el.textContent, 120) || 'Loading';
+          addFeedback('loading', el, txt);
+        }
+
+        for (const el of document.querySelectorAll('[aria-errormessage]')) {
+          if (feedback.length >= MAX_FEEDBACK) break;
+          if (!isElementVisible(el)) continue;
+          const errIds = (el.getAttribute('aria-errormessage') || '').trim().split(/\\s+/).filter(Boolean);
+          for (const id of errIds) {
+            const ref = document.getElementById(id);
+            if (ref && isElementVisible(ref)) {
+              addFeedback('validation_error', ref, ref.textContent);
+            }
+          }
+        }
+
+        for (const tbody of document.querySelectorAll('table tbody')) {
+          if (feedback.length >= MAX_FEEDBACK) break;
+          if (!isElementVisible(tbody)) continue;
+          const rows = Array.from(tbody.querySelectorAll('tr'));
+          if (rows.length === 0) {
+            addFeedback('empty_state', tbody, 'Empty table');
+          } else if (rows.length === 1) {
+            const cells = rows[0].querySelectorAll('td, th');
+            if (cells.length === 1 && cells[0].hasAttribute('colspan')) {
+              const t = cleanText(cells[0].textContent, 200);
+              if (t) addFeedback('empty_state', cells[0], t);
+            }
+          }
+        }
+
+        // 4. Interactive element collection
+        const INTERACTIVE_SELECTOR = [
+          'a[href]',
+          'button',
+          'input:not([type="hidden"])',
+          'textarea',
+          'select',
+          'summary',
+          '[contenteditable=""]',
+          '[contenteditable="true"]',
+          '[role="button"]',
+          '[role="link"]',
+          '[role="textbox"]',
+          '[role="searchbox"]',
+          '[role="combobox"]',
+          '[role="listbox"]',
+          '[role="option"]',
+          '[role="menuitem"]',
+          '[role="menuitemcheckbox"]',
+          '[role="menuitemradio"]',
+          '[role="tab"]',
+          '[role="checkbox"]',
+          '[role="radio"]',
+          '[role="switch"]',
+          '[role="spinbutton"]',
+          '[role="slider"]',
+          '[tabindex]',
+        ].join(', ');
+
+        let rawNodes = [];
+        let scanCapReached = false;
+        if (SCOPE === 'active_surface') {
+          const roots = [];
+          if (activeOverlay) roots.push(activeOverlay);
+          if (activeDialog && activeDialog !== activeOverlay) roots.push(activeDialog);
+          const seen = new Set();
+          for (const root of roots) {
+            for (const n of root.querySelectorAll(INTERACTIVE_SELECTOR)) {
+              if (!seen.has(n)) {
+                seen.add(n);
+                rawNodes.push(n);
+              }
+            }
+          }
+        } else if (SCOPE === 'selector') {
+          const seen = new Set();
+          if (scopeRoot.matches && scopeRoot.matches(INTERACTIVE_SELECTOR)) {
+            seen.add(scopeRoot);
+            rawNodes.push(scopeRoot);
+          }
+          for (const n of scopeRoot.querySelectorAll(INTERACTIVE_SELECTOR)) {
+            if (!seen.has(n)) {
+              seen.add(n);
+              rawNodes.push(n);
+            }
+          }
+        } else if (SCOPE === 'auto') {
+          // Collect priority surfaces independently before background DOM scan so >MAX_SCAN_NODES
+          // background elements never starve focused elements, active overlays, or active dialogs.
+          const seen = new Set();
+          const addNode = (n) => {
+            if (!n || seen.has(n)) return;
+            seen.add(n);
+            rawNodes.push(n);
+          };
+          if (activeEl && activeEl.matches && activeEl.matches(INTERACTIVE_SELECTOR)) {
+            addNode(activeEl);
+          }
+          if (activeOverlay) {
+            const trig = overlayTriggerMap.get(activeOverlay);
+            if (trig) addNode(trig);
+            if (activeOverlay.matches && activeOverlay.matches(INTERACTIVE_SELECTOR)) addNode(activeOverlay);
+            for (const n of activeOverlay.querySelectorAll(INTERACTIVE_SELECTOR)) addNode(n);
+          }
+          if (activeDialog && activeDialog !== activeOverlay) {
+            if (activeDialog.matches && activeDialog.matches(INTERACTIVE_SELECTOR)) addNode(activeDialog);
+            for (const n of activeDialog.querySelectorAll(INTERACTIVE_SELECTOR)) addNode(n);
+          }
+          for (const n of document.querySelectorAll(INTERACTIVE_SELECTOR)) {
+            if (rawNodes.length >= MAX_SCAN_NODES) {
+              if (!seen.has(n)) {
+                scanCapReached = true;
+                break;
+              }
+            }
+            addNode(n);
+          }
+        } else {
+          rawNodes = Array.from(document.querySelectorAll(INTERACTIVE_SELECTOR));
+        }
+
+        const candidates = [];
+        for (let i = 0; i < rawNodes.length; i++) {
+          if (candidates.length >= MAX_SCAN_NODES) {
+            scanCapReached = true;
+            break;
+          }
+          const el = rawNodes[i];
+          if (!isElementVisible(el)) continue;
+
+          const r = el.getBoundingClientRect();
+          const inVp = rectInViewport(r);
+          const tag = el.tagName.toLowerCase();
+          const role = getSemanticRole(el);
+          const isFocused = el === activeEl;
+          const isDisabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true' || el.closest('fieldset[disabled]'));
+          const isReadOnly = Boolean(el.readOnly || el.getAttribute('aria-readonly') === 'true');
+          const isRequired = Boolean(el.required || el.getAttribute('aria-required') === 'true');
+          const isInvalid = Boolean(
+            el.getAttribute('aria-invalid') === 'true' ||
+            (typeof el.willValidate === 'boolean' && el.willValidate && typeof el.checkValidity === 'function' && !el.checkValidity())
+          );
+
+          const inOverlay = Boolean(activeOverlay && (activeOverlay.contains(el) || overlayTriggerMap.get(activeOverlay) === el));
+          const inDialog = Boolean(activeDialog && activeDialog.contains(el));
+
+          // 6 deterministic priority tiers for scope='auto':
+          // 1: focused, 2: active overlay, 3: active dialog, 4: invalid/required/submit, 5: inViewport, 6: off-screen/background
+          let tier = 6;
+          if (isFocused) tier = 1;
+          else if (inOverlay) tier = 2;
+          else if (inDialog) tier = 3;
+          else if (isInvalid || (isRequired && typeof el.value === 'string' && el.value.length === 0)) tier = 4;
+          else if (inVp) tier = 5;
+
+          candidates.push({ el, r, inVp, tag, role, isFocused, isDisabled, isReadOnly, isRequired, isInvalid, inOverlay, inDialog, tier, order: i });
+        }
+
+        const ordered = SCOPE === 'auto'
+          ? [...candidates].sort((a, b) => (a.tier !== b.tier ? a.tier - b.tier : a.order - b.order))
+          : candidates;
+
+        const selected = ordered.slice(0, MAX_ELEMENTS);
+
+        const elements = selected.map((item, idx) => {
+          const { el, r, inVp, tag, role, isFocused, isDisabled, isReadOnly, isRequired, isInvalid, inOverlay, inDialog } = item;
+          const sel = buildUniqueSelector(el);
+          const label = getAccessibleName(el);
+
+          let safeValue;
+          if (typeof el.value === 'string' && el.value.length > 0) {
+            const isPwd = tag === 'input' && (el.type || '').toLowerCase() === 'password';
+            safeValue = isPwd ? '[REDACTED]' : el.value.slice(0, 120);
+          }
+
+          let checked;
+          const ariaChecked = el.getAttribute('aria-checked');
+          if (ariaChecked === 'true') checked = true;
+          else if (ariaChecked === 'false') checked = false;
+          else if (ariaChecked === 'mixed') checked = 'mixed';
+          else if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) checked = Boolean(el.checked);
+
+          let selectedState;
+          const ariaSelected = el.getAttribute('aria-selected');
+          if (ariaSelected === 'true') selectedState = true;
+          else if (ariaSelected === 'false') selectedState = false;
+          else if (tag === 'option') selectedState = Boolean(el.selected);
+
+          let expandedState;
+          const ariaExpanded = el.getAttribute('aria-expanded');
+          if (ariaExpanded === 'true') expandedState = true;
+          else if (ariaExpanded === 'false') expandedState = false;
+          else if (tag === 'summary' && el.parentElement && el.parentElement.tagName === 'DETAILS') {
+            expandedState = Boolean(el.parentElement.open);
+          }
+
+          const description = resolveIdRefsText(el.getAttribute('aria-describedby'), 160);
+          let validationMessage = resolveIdRefsText(el.getAttribute('aria-errormessage'), 160);
+          if (!validationMessage && isInvalid && typeof el.validationMessage === 'string' && el.validationMessage) {
+            validationMessage = cleanText(el.validationMessage, 160);
+          }
+
+          if (isInvalid && validationMessage) {
+            addFeedback('validation_error', el, validationMessage);
+          }
+
+          const dlgEl = el.closest('dialog[open], [role="dialog"], [role="alertdialog"]');
+          const formEl = el.closest('form');
+          const regionEl = el.closest('fieldset, [role="region"], section[aria-label], section[aria-labelledby], nav[aria-label]');
+          const rowEl = el.closest('tr, [role="row"]');
+
+          const dlgCtx = dlgEl ? getSurfaceLabel(dlgEl) : '';
+          const formCtx = formEl ? getSurfaceLabel(formEl) : '';
+          const regionCtx = regionEl ? getSurfaceLabel(regionEl) : '';
+          let rowCtx = '';
+          if (rowEl) {
+            const cells = Array.from(rowEl.querySelectorAll('th, td, [role="gridcell"], [role="cell"], [role="rowheader"]'))
+              .map(c => cleanText(c.textContent, 40))
+              .filter(Boolean);
+            if (cells.length > 0) {
+              rowCtx = cleanText(cells.slice(0, 4).join(' | '), 140);
+            }
+          }
+
+          const surfaceCtx = inOverlay ? 'overlay' : inDialog ? 'dialog' : (activeOverlay || activeDialog ? 'page' : undefined);
+          const ctx = {};
+          if (surfaceCtx) ctx.surface = surfaceCtx;
+          if (dlgCtx) ctx.dialog = dlgCtx;
+          if (formCtx) ctx.form = formCtx;
+          if (regionCtx) ctx.region = regionCtx;
+          if (rowCtx) ctx.row = rowCtx;
+
+          return {
+            elementId: 'dom_' + (idx + 1),
+            tag,
+            role,
+            label,
+            ...(safeValue !== undefined ? { value: safeValue } : {}),
+            ...(sel ? { selector: sel } : {}),
+            bounds: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
+            inViewport: inVp,
+            ...(isFocused ? { focused: true } : {}),
+            ...(isDisabled ? { disabled: true } : {}),
+            ...(isReadOnly ? { readOnly: true } : {}),
+            ...(isRequired ? { required: true } : {}),
+            ...(isInvalid ? { invalid: true } : {}),
+            ...(checked !== undefined ? { checked } : {}),
+            ...(selectedState !== undefined ? { selected: selectedState } : {}),
+            ...(expandedState !== undefined ? { expanded: expandedState } : {}),
+            ...(description ? { description } : {}),
+            ...(validationMessage ? { validationMessage } : {}),
+            ...(Object.keys(ctx).length > 0 ? { context: ctx } : {}),
+          };
+        });
+
+        return {
+          url: location.href,
+          title: document.title,
+          activeSurface,
+          feedback,
+          matchedElements: candidates.length,
+          scanCapReached,
+          elements,
+        };
       })()`,
       returnByValue: true,
     });
-    const data = evalRes.result?.value ?? { url: "", title: "", elements: [] };
-    return {
-      ok: true as const,
-      sessionId: session.sessionId,
-      tabId,
-      url: data.url,
-      title: data.title,
-      totalElements: data.elements.length,
-      elements: data.elements,
+
+    if (evalRes.exceptionDetails) {
+      const desc =
+        evalRes.exceptionDetails.exception?.description ?? evalRes.exceptionDetails.text ?? "DOM observation failed.";
+      throw new NativeBridgeError("CDP_ERROR", desc);
+    }
+
+    const raw = evalRes.result?.value;
+    if (!raw) {
+      throw new NativeBridgeError("CDP_ERROR", "DOM observation returned no data.");
+    }
+
+    if (raw.scopeError) {
+      if (raw.scopeError.status === "ambiguous") {
+        throw new NativeBridgeError(
+          "AMBIGUOUS_TARGET",
+          `Scope selector '${options.selector}' matched ${raw.scopeError.count} elements; a unique selector is required.`
+        );
+      }
+      if (raw.scopeError.status === "invalid") {
+        throw new NativeBridgeError(
+          "INVALID_ARGS",
+          `Invalid CSS scope selector '${options.selector}': ${raw.scopeError.message}`
+        );
+      }
+      throw new NativeBridgeError("STALE_TARGET", `Scope selector '${options.selector}' was not found in DOM.`);
+    }
+
+    const redactOpt = (s?: string) => (s !== undefined ? redactSensitiveText(s) : undefined);
+    let sanitizedElements: CdpElementInfo[] = raw.elements.map((el) => {
+      const sensitive = isSensitiveTarget({ role: el.role, label: el.label, selector: el.selector });
+      return {
+        ...el,
+        label: redactSensitiveText(el.label),
+        ...(el.selector !== undefined ? { selector: redactSensitiveText(el.selector) } : {}),
+        ...(el.value !== undefined
+          ? { value: sensitive ? "[REDACTED]" : redactSensitiveText(el.value) }
+          : {}),
+        ...(el.description !== undefined ? { description: redactOpt(el.description) } : {}),
+        ...(el.validationMessage !== undefined ? { validationMessage: redactOpt(el.validationMessage) } : {}),
+        ...(el.context
+          ? {
+              context: {
+                ...(el.context.surface ? { surface: el.context.surface } : {}),
+                ...(el.context.dialog ? { dialog: redactSensitiveText(el.context.dialog) } : {}),
+                ...(el.context.form ? { form: redactSensitiveText(el.context.form) } : {}),
+                ...(el.context.region ? { region: redactSensitiveText(el.context.region) } : {}),
+                ...(el.context.row ? { row: redactSensitiveText(el.context.row) } : {}),
+              },
+            }
+          : {}),
+      };
+    });
+
+    let sanitizedFeedback: CdpFeedbackItem[] = raw.feedback.map((f) => ({
+      ...f,
+      text: redactSensitiveText(f.text),
+      ...(f.selector !== undefined ? { selector: redactSensitiveText(f.selector) } : {}),
+    }));
+
+    const activeSurface: CdpActiveSurface = {
+      ...raw.activeSurface,
+      ...(raw.activeSurface.label !== undefined ? { label: redactSensitiveText(raw.activeSurface.label) } : {}),
+      ...(raw.activeSurface.selector !== undefined ? { selector: redactSensitiveText(raw.activeSurface.selector) } : {}),
+      ...(raw.activeSurface.triggerSelector !== undefined
+        ? { triggerSelector: redactSensitiveText(raw.activeSurface.triggerSelector) }
+        : {}),
     };
+
+    const buildResult = (
+      elems: CdpElementInfo[],
+      fb: CdpFeedbackItem[],
+      byteTruncated = false
+    ): CdpObserveResult => {
+      const omitted = Math.max(0, raw.matchedElements - elems.length);
+      return {
+        ok: true as const,
+        sessionId: session.sessionId,
+        tabId,
+        url: redactSensitiveText(raw.url),
+        title: redactSensitiveText(raw.title),
+        activeSurface,
+        feedback: fb,
+        totalElements: elems.length,
+        coverage: {
+          scope,
+          matchedElements: raw.matchedElements,
+          returnedElements: elems.length,
+          omittedElements: omitted,
+          truncated: omitted > 0 || raw.scanCapReached || byteTruncated,
+          ...(raw.scanCapReached ? { scanCapReached: true } : {}),
+        },
+        elements: elems,
+      };
+    };
+
+    let result = buildResult(sanitizedElements, sanitizedFeedback);
+    if (Buffer.byteLength(JSON.stringify(result, null, 2), "utf8") > maxPayloadBytes) {
+      let lo = 0;
+      let hi = sanitizedElements.length;
+      let best = 0;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        const candidate = buildResult(sanitizedElements.slice(0, mid), sanitizedFeedback, true);
+        if (Buffer.byteLength(JSON.stringify(candidate, null, 2), "utf8") <= maxPayloadBytes) {
+          best = mid;
+          lo = mid + 1;
+        } else {
+          hi = mid - 1;
+        }
+      }
+      sanitizedElements = sanitizedElements.slice(0, best);
+
+      // If metadata + feedback alone still exceed maxPayloadBytes (e.g. multibyte UTF-8), trim feedback too.
+      let fbBest = sanitizedFeedback.length;
+      if (
+        Buffer.byteLength(JSON.stringify(buildResult(sanitizedElements, sanitizedFeedback, true), null, 2), "utf8") >
+        maxPayloadBytes
+      ) {
+        let fLo = 0;
+        let fHi = sanitizedFeedback.length;
+        fbBest = 0;
+        while (fLo <= fHi) {
+          const fMid = Math.floor((fLo + fHi) / 2);
+          const candidate = buildResult(sanitizedElements, sanitizedFeedback.slice(0, fMid), true);
+          if (Buffer.byteLength(JSON.stringify(candidate, null, 2), "utf8") <= maxPayloadBytes) {
+            fbBest = fMid;
+            fLo = fMid + 1;
+          } else {
+            fHi = fMid - 1;
+          }
+        }
+        sanitizedFeedback = sanitizedFeedback.slice(0, fbBest);
+      }
+
+      result = buildResult(sanitizedElements, sanitizedFeedback, true);
+    }
+
+    return result;
   }
 
   async screenshot(options: { sessionId?: string; tabId?: string } = {}) {

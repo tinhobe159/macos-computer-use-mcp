@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-11-28
+
+### Changed
+- **Default `cdp_observe` ordering (`scope: "auto"`):** Prioritizes focused elements, active overlay options/triggers, active dialog/panel controls, invalid or empty required fields, and in-viewport interactive elements ahead of off-screen/background elements before applying `maxElements` (`100` default, `1..300`). Priority surfaces are collected independently before background DOM scanning (`MAX_SCAN_NODES = 1500`) so large forms do not starve portal overlays.
+
+### Added
+- **Active surface detection & uncertainty reporting (`src/cdp.ts`):** Generic DOM and WAI-ARIA detection of open `<dialog>`, `[role="dialog"]`, `[role="alertdialog"]`, `[popover]:popover-open`, `[role="listbox"]`, `[role="menu"]`, and `[aria-expanded="true"]` + `aria-controls`/`aria-owns` portal overlays, reporting `activeSurface` with `confidence` and `uncertainReason` when competing surfaces are ambiguous.
+- **Semantic element enrichment & context (`src/cdp.ts`):** Enriches elements (when evidence exists) with accessible `label`, semantic `role`, `inViewport`, `focused`, `disabled`, `readOnly`, `required`, `invalid`, `checked`, `selected`, `expanded`, `description`, `validationMessage`, and bounded `context` (`surface`, `dialog`, `form`, `region`, `row`), while preserving document-unique selector generation.
+- **Visible UI feedback (`src/cdp.ts`):** Bounded `feedback` array (`alert`, `live_region`, `validation_error`, `loading`, `empty_state`; max 20 items, 200 chars/item) without dumping `document.body.innerText` or running continuous mutation observers.
+- **Scoped observation & coverage metadata (`src/schemas.ts`, `src/server.ts`, `src/cdp.ts`):** Optional `scope` (`"auto"`, `"page"`, `"active_surface"`, `"selector"`) and `selector` (validated uniquely before scanning), plus `coverage` (`matchedElements`, `returnedElements`, `omittedElements`, `truncated`, `scanCapReached`) and `65,536`-byte UTF-8 payload budgeting across elements and feedback.
+- **Redaction & tests (`src/cdp.ts`, `test/cdp-observe.test.ts`, `test/schemas.test.ts`):** Redacts password inputs, `isSensitiveTarget` values, and sensitive tokens across values, labels, descriptions, validation messages, feedback, context, and selectors; adds regression tests and `scripts/benchmark-cdp-observe.mjs`.
+
 ## [0.2.2] - 2026-11-28
 
 ### Fixed
