@@ -399,13 +399,14 @@ describe("Native AX availability when CDP backend is unavailable", () => {
       const winRes = await client.callTool({ name: "list_windows", arguments: {} });
       assert.equal(Boolean(winRes.isError), false);
       const winData = JSON.parse((winRes.content as Array<{ text: string }>)[0].text) as {
-        windows: Array<{ windowId: number }>;
+        windows: Array<{ windowId: number; allowlisted?: boolean }>;
       };
       assert.ok(Array.isArray(winData.windows));
-      if (winData.windows.length > 0) {
+      const allowlistedWindow = winData.windows.find((w) => w.allowlisted);
+      if (allowlistedWindow) {
         const obsRes = await client.callTool({
           name: "observe_window",
-          arguments: { windowId: winData.windows[0].windowId, maxDepth: 2, maxNodes: 20 },
+          arguments: { windowId: allowlistedWindow.windowId, maxDepth: 2, maxNodes: 20 },
         });
         assert.equal(Boolean(obsRes.isError), false);
       }

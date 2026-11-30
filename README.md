@@ -49,7 +49,7 @@ The server enforces a trusted `MACOS_CONTROL_INPUT_MODE` environment variable (a
 
 ## Tools (12)
 
-1. `list_windows` — Lists visible windows belonging to allowlisted apps (`windowId`, `appName`, `bundleId`, `title`, `bounds`, `isFrontmost`).
+1. `list_windows` — Lists all visible non-sensitive windows (`windowId`, `appName`, `bundleId`, `title`, `bounds`, `isFrontmost`, `allowlisted`).
 2. `capture_window` — Captures a specific window by `windowId` in-memory via `ScreenCaptureKit` (`SCScreenshotManager`) and returns a PNG image along with `bounds` (in macOS points), `scaleFactor`, `imageWidth`, `imageHeight`, and `coordinateUnit: "points"`.
 3. `focus_app` — Brings an allowlisted app to the foreground by `windowId`, `appName`, or `bundleId` (using `AXRaise` when `windowId` is provided). Blocked in `background_strict`.
 4. `mouse_action` — `click`, `double_click`, `move`, `drag`, `scroll` via `CGEvent`. Supports `coordinateSpace: "window"` (macOS points), `"image_pixels"` (raw PNG pixels from `capture_window`, automatically divided by `scaleFactor`), and `"screen"`. Blocked in `background_strict`.

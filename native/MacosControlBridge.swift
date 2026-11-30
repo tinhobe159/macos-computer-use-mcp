@@ -616,16 +616,8 @@ struct MacosControlBridge {
     // MARK: - Commands
 
     static func handleWindows() throws {
-        let allowlist = MacosControlConfig.parseAllowlist()
-        if allowlist.isEmpty {
-            throw BridgeError(
-                code: "ALLOWLIST_EMPTY",
-                message: "MACOS_CONTROL_ALLOWLIST is empty or not set. Configure at least one allowed app name or bundle ID."
-            )
-        }
-
         let windows = listAllOnScreenWindows().filter { win in
-            MacosControlConfig.isAllowed(appName: win.appName, bundleId: win.bundleId, allowlist: allowlist)
+            !MacosControlConfig.isBlocked(appName: win.appName, bundleId: win.bundleId)
         }
 
         struct Response: Encodable {

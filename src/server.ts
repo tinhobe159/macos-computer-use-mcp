@@ -42,6 +42,7 @@ import {
 import {
   checkAppAccess,
   checkInputPolicy,
+  isBlockedApp,
   parseAllowlist,
   resolveTrustedInputMode,
 } from "./security.js";
@@ -99,10 +100,15 @@ function formatToolError(err: unknown) {
   };
 }
 
-async function getAllowedWindows(): Promise<NativeWindowInfo[]> {
-  const allowlist = requireAllowlist();
+async function listVisibleWindows(): Promise<Array<NativeWindowInfo & { allowlisted: boolean }>> {
+  const allowlist = parseAllowlist();
   const res = await runNativeBridge<{ ok: true; windows: NativeWindowInfo[] }>(["windows"]);
-  return res.windows.filter((win) => checkAppAccess(win.appName, win.bundleId, allowlist).allowed);
+  return res.windows
+    .filter((win) => !isBlockedApp(win.appName, win.bundleId))
+    .map((win) => ({
+      ...win,
+      allowlisted: checkAppAccess(win.appName, win.bundleId, allowlist).allowed,
+    }));
 }
 
 function extractExpectedOutcomeSecrets(expectedOutcome?: {
@@ -177,12 +183,12 @@ export function createMacosControlServer(options: { cdpManager?: CdpManager } = 
     "list_windows",
     {
       description:
-        "List visible macOS windows belonging to apps in MACOS_CONTROL_ALLOWLIST (sensitive apps are always excluded).",
+        "List all visible macOS windows (sensitive apps are always excluded). Interacting with or capturing a window still requires the app to be in MACOS_CONTROL_ALLOWLIST.",
       inputSchema: ListWindowsInputSchema,
     },
     async (args) => {
       try {
-        let windows = await getAllowedWindows();
+        let windows = await listVisibleWindows();
         if (args.appName) {
           const filter = args.appName.trim().toLowerCase();
           windows = windows.filter((w) => w.appName.toLowerCase().includes(filter));

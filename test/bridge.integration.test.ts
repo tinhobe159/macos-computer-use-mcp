@@ -32,10 +32,20 @@ async function runBridge(
 }
 
 describe("Native Swift bridge integration", () => {
-  it("denies windows command when MACOS_CONTROL_ALLOWLIST is empty", async () => {
+  it("lists non-sensitive windows when MACOS_CONTROL_ALLOWLIST is empty, while action commands still deny", async () => {
     const res = await runBridge(["windows"], "");
-    assert.equal(res.code, 1);
-    const err = JSON.parse(res.stderr) as { ok: boolean; code: string };
+    assert.equal(res.code, 0);
+    const parsed = JSON.parse(res.stdout) as { ok: boolean; windows: Array<{ appName: string }> };
+    assert.equal(parsed.ok, true);
+    assert.ok(Array.isArray(parsed.windows));
+
+    const focusRes = await runBridge(
+      ["focus", "--bundle-id", "com.apple.TextEdit"],
+      "",
+      { MACOS_CONTROL_INPUT_MODE: "foreground" }
+    );
+    assert.equal(focusRes.code, 1);
+    const err = JSON.parse(focusRes.stderr) as { ok: boolean; code: string };
     assert.equal(err.ok, false);
     assert.equal(err.code, "ALLOWLIST_EMPTY");
   });
@@ -53,12 +63,13 @@ describe("Native Swift bridge integration", () => {
     assert.equal(listRes.code, 0);
     const parsed = JSON.parse(listRes.stdout) as {
       ok: boolean;
-      windows: Array<{ windowId: number }>;
+      windows: Array<{ windowId: number; appName: string }>;
     };
-    if (parsed.windows.length === 0) {
+    const allowlistedWindow = parsed.windows.find((w) => ["TextEdit", "Finder"].includes(w.appName));
+    if (!allowlistedWindow) {
       return;
     }
-    const targetId = parsed.windows[0].windowId;
+    const targetId = allowlistedWindow.windowId;
     const res = await runBridge(
       [
         "mouse",
